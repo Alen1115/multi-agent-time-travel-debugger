@@ -1,6 +1,6 @@
 # Multi-Agent Time-Travel Debugger
 
-> Local prototype. Not published. Built by Muse.
+> Built by Muse.
 
 Not a conversation log. An interception layer that sits between agents
 and the outside world, so a multi-agent run can be rewound, forked, and
@@ -22,6 +22,22 @@ curl -fsSL https://raw.githubusercontent.com/Alen1115/multi-agent-time-travel-de
 
 That downloads one prebuilt binary (the timeline UI is embedded
 in it) and puts `matd` on your PATH.
+
+### Windows warning? That's expected (for now)
+
+The Windows binary is not code-signed yet (free SignPath
+Foundation signing is being set up), so Windows and Edge warn
+about an unknown publisher. This is normal for a new open
+source release, not a virus warning. To proceed:
+
+1. In Edge, if the download is blocked, click the download and
+   choose **Keep** (仍要保留).
+2. When you run `matd-windows-x86_64.exe`, if SmartScreen says
+   "Windows protected your PC", click **More info** (其他資訊),
+   then **Run anyway** (仍要執行).
+
+You can verify the download against the `.sha256` file next to
+it on the release page.
 
 ## Why local-first, cross-model, open format
 
