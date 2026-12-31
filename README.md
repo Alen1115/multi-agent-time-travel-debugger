@@ -449,3 +449,7 @@ React＋React Flow 分支時間軸介面、紅隊稽核全修、Python 框架
 桌面編譯要在 Windows／macOS 上做；Windows ReFS 區塊克隆已實作，
 待真 Dev Drive 驗證（見 VERIFY.md）。
 用法見上方英文 Run 段落，指令皆已實測。
+
+## Code signing
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
