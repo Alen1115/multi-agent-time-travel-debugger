@@ -342,11 +342,15 @@ export default function App() {
       <main className="main">
         <section className="canvas">
           <ReactFlow
+            key={`${session.events.length}-${folded}`}
             nodes={nodes}
             edges={edges}
             nodeTypes={nodeTypes}
             fitView
-            fitViewOptions={{ padding: 0.22, maxZoom: 1.05 }}
+            fitViewOptions={{ padding: 0.18, maxZoom: 1.25 }}
+            onInit={(instance) =>
+              instance.fitView({ padding: 0.18, maxZoom: 1.25 })
+            }
             onlyRenderVisibleElements
             minZoom={0.05}
             maxZoom={1.6}
