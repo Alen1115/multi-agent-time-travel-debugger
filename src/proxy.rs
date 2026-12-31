@@ -190,7 +190,7 @@ impl HttpHandler for ProxyHandler {
         _ctx: &HttpContext,
         req: Request<Body>,
     ) -> RequestOrResponse {
-        let (parts, body) = req.into_parts();
+        let (mut parts, body) = req.into_parts();
         let bytes = collect_body(body).await;
         if parts.method.as_str() == "CONNECT" {
             // Tunnel setup for HTTPS, not an effect. The real request
@@ -359,6 +359,26 @@ impl HttpHandler for ProxyHandler {
             }
         }
 
+        // MITM-decrypted requests arrive with a path-only URI;
+        // hyper's client needs an absolute URI to dial upstream
+        // (UserAbsoluteUriRequired otherwise, seen with POSTs
+        // from Python urllib). Rebuild it from the Host header.
+        if parts.uri.authority().is_none() {
+            if let Some(host) = parts
+                .headers
+                .get("host")
+                .and_then(|value| value.to_str().ok())
+            {
+                let path = parts
+                    .uri
+                    .path_and_query()
+                    .map(|pq| pq.as_str())
+                    .unwrap_or("/");
+                if let Ok(uri) = format!("https://{host}{path}").parse() {
+                    parts.uri = uri;
+                }
+            }
+        }
         self.pending.push_back(effect);
         RequestOrResponse::Request(Request::from_parts(parts, Body::from(bytes)))
     }
