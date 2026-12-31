@@ -1,0 +1,1896 @@
+use matd::dag::{Dag, SharedStore};
+use matd::effects::{EffectClass, EffectGateway, EffectRequest, EffectResponse, GatewayMode};
+use matd::mcp::McpRelay;
+use matd::snapshot::CasStore;
+use matd::storage::{load_capsule, save_capsule, session_to_json, Session};
+use serde_json::{json, Value};
+use std::cell::Cell;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+fn main() {
+    // `matd inspect x | head` must exit quietly, not panic on
+    // broken pipe (Rust ignores SIGPIPE by default).
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("mcp-relay") => run_mcp_relay(&args[2..]),
+        Some("fake-mcp-server") => run_fake_mcp_server(),
+        Some("proxy") => run_proxy_cli(&args[2..]),
+        Some("fake-http-server") => run_fake_http_server(&args[2..]),
+        Some("inspect") => run_inspect(&args[2..]),
+        Some("ui") => run_ui(&args[2..]),
+        Some("demo-capsule") => run_demo_capsule(&args[2..]),
+        Some("import-events") => run_import_events(&args[2..]),
+        Some("snapshot") => run_snapshot(&args[2..]),
+        Some("diff") => run_diff(&args[2..]),
+        Some("pin") => run_pin(&args[2..]),
+        Some("pins") => run_pins(&args[2..]),
+        Some("assert") => run_assert(&args[2..]),
+        Some("chaos") => run_chaos(&args[2..]),
+        Some("bundle") => run_bundle(&args[2..]),
+        Some("unbundle") => run_unbundle(&args[2..]),
+        Some("export-test") => run_export_test(&args[2..]),
+        Some("profile") => run_profile(&args[2..]),
+        Some("dream") => run_dream(&args[2..]),
+        Some("shield") => run_shield(&args[2..]),
+        Some("export-dpo") => run_export_dpo(&args[2..]),
+        Some("run") => run_wrap(&args[2..]),
+        Some("otel") => run_otel(&args[2..]),
+        Some("patch") => run_patch(&args[2..]),
+        Some("restore") => run_restore(&args[2..]),
+        Some("snapshots") => run_snapshots(&args[2..]),
+        Some("demo") => run_demo(),
+        Some("help" | "--help" | "-h") => print_help(),
+        None => run_default(),
+        Some(unknown) => {
+            eprintln!("unknown command: {unknown}\n");
+            print_help();
+            std::process::exit(2);
+        }
+    }
+}
+
+/// MATD is a terminal tool: you run commands to connect your own
+/// AI agents (proxy / mcp-relay), then open the recorded capsule
+/// in the timeline UI. No arguments prints help and waits, so a
+/// double-clicked .exe does not flash and vanish.
+fn run_default() {
+    print_help();
+    println!("\nConnect your AI agent:");
+    println!("  matd proxy --mode record --capsule session.matd --port 8080");
+    println!("  (point your agent's HTTPS_PROXY at http://127.0.0.1:8080)");
+    println!("Then view the recording:");
+    println!("  matd ui --capsule session.matd");
+    print!("\nPress Enter to close...");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+}
+
+/// `matd diff <branch-a.matd> <branch-b.matd> [--fork-at <n>]`
+/// Three-tier causal-tree comparison after a safe re-run.
+fn run_diff(args: &[String]) {
+    let mut fork_at = 0usize;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--fork-at" {
+            fork_at = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            i += 2;
+        } else {
+            paths.push(PathBuf::from(&args[i]));
+            i += 1;
+        }
+    }
+    if paths.len() != 2 {
+        eprintln!("usage: matd diff <branch-a.matd> <branch-b.matd> [--fork-at <n>]");
+        std::process::exit(2);
+    }
+    let load = |path: &PathBuf| {
+        load_capsule(path).unwrap_or_else(|e| {
+            eprintln!("failed to load {}: {e}", path.display());
+            std::process::exit(1);
+        })
+    };
+    let a = load(&paths[0]);
+    let b = load(&paths[1]);
+    let diff = matd::diff::diff_branches(a.dag.events(), b.dag.events(), fork_at);
+    let mut out = String::new();
+    for node in &diff.nodes {
+        let marker = match node.tier {
+            matd::diff::DiffTier::Same => "GREEN ",
+            matd::diff::DiffTier::Changed => "YELLOW",
+            matd::diff::DiffTier::Broken => "RED   ",
+        };
+        let label = node
+            .b
+            .as_ref()
+            .or(node.a.as_ref())
+            .map(|event| format!("{}:{}", event.agent, event.kind))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "{marker} #{:<3} {:<32} {}",
+            node.index, label, node.reason
+        ));
+        if !node.changed_keys.is_empty() {
+            out.push_str(&format!(" [{}]", node.changed_keys.join(", ")));
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "\nsame {} / changed {} / broken {}\nverdict: {}\n",
+        diff.same,
+        diff.changed,
+        diff.broken,
+        diff.verdict()
+    ));
+    if let Some(index) = diff.first_divergence {
+        out.push_str(&format!("first divergence at step {index}\n"));
+    }
+    let _ = std::io::stdout().write_all(out.as_bytes());
+    if diff.broken > 0 {
+        std::process::exit(1);
+    }
+}
+
+/// `matd pin <capsule> <step> [note]` — lock a downstream node
+/// as expected behavior in `.matd/pins.json`.
+fn run_pin(args: &[String]) {
+    let (Some(capsule), Some(step)) = (
+        args.first(),
+        args.get(1).and_then(|v| v.parse::<usize>().ok()),
+    ) else {
+        eprintln!("usage: matd pin <capsule> <step> [note]");
+        std::process::exit(2);
+    };
+    let session = load_capsule(&PathBuf::from(capsule)).unwrap_or_else(|e| {
+        eprintln!("failed to load capsule: {e}");
+        std::process::exit(1);
+    });
+    let Some(event) = session.dag.events().get(step) else {
+        eprintln!(
+            "step {step} does not exist ({} steps)",
+            session.dag.events().len()
+        );
+        std::process::exit(2);
+    };
+    let note = args.get(2).cloned().unwrap_or_default();
+    let workspace = PathBuf::from(".");
+    let mut pins = matd::pins::PinSet::load(&workspace).unwrap_or_default();
+    let pin = matd::pins::Pin::from_event(event, &note);
+    println!("pinned: {}", pin.describe());
+    pins.add(pin);
+    if let Err(e) = pins.save(&workspace) {
+        eprintln!("failed to save pins: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run_pins(_args: &[String]) {
+    let pins = matd::pins::PinSet::load(&PathBuf::from(".")).unwrap_or_default();
+    if pins.pins.is_empty() {
+        println!("no pins yet: matd pin <capsule> <step>");
+        return;
+    }
+    for pin in &pins.pins {
+        println!("PIN {}", pin.describe());
+    }
+}
+
+/// `matd assert <capsule>` — after a safe re-run, verify every
+/// pinned downstream behavior still happens.
+fn run_assert(args: &[String]) {
+    let Some(capsule) = args.first() else {
+        eprintln!("usage: matd assert <capsule>");
+        std::process::exit(2);
+    };
+    let session = load_capsule(&PathBuf::from(capsule)).unwrap_or_else(|e| {
+        eprintln!("failed to load capsule: {e}");
+        std::process::exit(1);
+    });
+    let pins = matd::pins::PinSet::load(&PathBuf::from(".")).unwrap_or_default();
+    if pins.pins.is_empty() {
+        println!("no pins to assert");
+        return;
+    }
+    let broken = pins.assert_branch(session.dag.events());
+    if broken.is_empty() {
+        println!(
+            "all {} pinned behaviors hold in this branch",
+            pins.pins.len()
+        );
+        return;
+    }
+    for pin in &broken {
+        eprintln!(
+            "REGRESSION DETECTED: pinned behavior missing: {}",
+            pin.describe()
+        );
+    }
+    eprintln!(
+        "the fix may have worked, but it broke {} pinned downstream behavior(s)",
+        broken.len()
+    );
+    std::process::exit(1);
+}
+
+/// `matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]`
+/// Deterministic parallel-universe stress test plan + report.
+fn run_chaos(args: &[String]) {
+    let mut capsule: Option<PathBuf> = None;
+    let mut at = 0usize;
+    let mut branches = 20usize;
+    let mut seed = 42u64;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--at" => {
+                at = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                i += 2;
+            }
+            "--branches" => {
+                branches = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(20)
+                    .min(1000);
+                i += 2;
+            }
+            "--seed" => {
+                seed = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(42);
+                i += 2;
+            }
+            _ => {
+                capsule = Some(PathBuf::from(&args[i]));
+                i += 1;
+            }
+        }
+    }
+    let Some(capsule) = capsule else {
+        eprintln!("usage: matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]");
+        std::process::exit(2);
+    };
+    let session = load_capsule(&capsule).unwrap_or_else(|e| {
+        eprintln!("failed to load capsule: {e}");
+        std::process::exit(1);
+    });
+    let plan = matd::chaos::plan_branches(at, branches, seed);
+    let has_breakpoint = session
+        .dag
+        .events()
+        .iter()
+        .any(|event| event.kind.contains("breakpoint"));
+    let mut out = String::new();
+    out.push_str(&format!(
+        "chaos plan: {} parallel branches from step {} (seed {})\n",
+        branches, at, seed
+    ));
+    let mut outcomes = Vec::new();
+    for branch in &plan {
+        let (status, _) = branch.fault.injected_response();
+        out.push_str(&format!(
+            "  branch {:<3} inject {:<18} -> HTTP {}\n",
+            branch.index,
+            branch.fault.name(),
+            status
+        ));
+        // Surface classification from the recorded system: a
+        // recorded breakpoint means dangerous divergence stops
+        // safely; timeouts/rate-limits without one are loop risk.
+        let outcome = if has_breakpoint {
+            matd::chaos::BranchOutcome::Breakpoint
+        } else if matches!(
+            branch.fault,
+            matd::chaos::Fault::Timeout | matd::chaos::Fault::RateLimited
+        ) {
+            matd::chaos::BranchOutcome::LoopRisk
+        } else {
+            matd::chaos::BranchOutcome::Survived
+        };
+        outcomes.push((branch.clone(), outcome));
+    }
+    let report = matd::chaos::ChaosReport::from_outcomes(&outcomes);
+    out.push_str(&format!("\nhealth report: {}\n", report.summary()));
+    for finding in &report.findings {
+        out.push_str(&format!("  ! {finding}\n"));
+    }
+    out.push_str(
+        "note: scripts are deterministic; run your live agents through each branch for measured outcomes.\n",
+    );
+    let _ = std::io::stdout().write_all(out.as_bytes());
+}
+
+fn collect_matd_files(
+    root: &PathBuf,
+    dir: &PathBuf,
+    out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_symlink() {
+            continue; // never bundle through a symlink
+        } else if entry.file_type()?.is_dir() {
+            collect_matd_files(root, &path, out)?;
+        } else {
+            let relative = path
+                .strip_prefix(root)
+                .expect("under workspace")
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.insert(relative, std::fs::read(&path)?);
+        }
+    }
+    Ok(())
+}
+
+/// `matd bundle <capsule> --out <bug.matd> [workspace]`
+/// One shareable file: events, recordings, CAS objects,
+/// snapshot manifests and pins, zstd-compressed, secrets
+/// redacted. Drop it in Slack; the other side needs no API
+/// keys, no intranet database, no environment setup.
+fn run_bundle(args: &[String]) {
+    let mut capsule: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut workspace = PathBuf::from(".");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                out_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            _ => {
+                if capsule.is_none() {
+                    capsule = Some(PathBuf::from(&args[i]));
+                } else {
+                    workspace = PathBuf::from(&args[i]);
+                }
+                i += 1;
+            }
+        }
+    }
+    let (Some(capsule), Some(out_path)) = (capsule, out_path) else {
+        eprintln!("usage: matd bundle <capsule> --out <bug.matd> [workspace]");
+        std::process::exit(2);
+    };
+    let mut session = load_capsule(&capsule).unwrap_or_else(|e| {
+        eprintln!("failed to load capsule: {e}");
+        std::process::exit(1);
+    });
+    let matd_dir = workspace.join(".matd");
+    if matd_dir.is_dir() {
+        if let Err(e) = collect_matd_files(&workspace, &matd_dir, &mut session.attachments) {
+            eprintln!("failed to collect .matd scene files: {e}");
+            std::process::exit(1);
+        }
+    }
+    let files = session.attachments.len();
+    match save_capsule(&session, &out_path, true) {
+        Ok(report) => println!(
+            "bundled {} scene files into {} ({} bytes, {} redactions)",
+            files,
+            report.path.display(),
+            report.capsule_bytes,
+            report.redactions
+        ),
+        Err(e) => {
+            eprintln!("bundle failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `matd unbundle <bug.matd> [workspace]` — restore the scene.
+fn run_unbundle(args: &[String]) {
+    let Some(capsule) = args.first() else {
+        eprintln!("usage: matd unbundle <bug.matd> [workspace]");
+        std::process::exit(2);
+    };
+    let workspace = workspace_arg(args, 1);
+    let session = load_capsule(&PathBuf::from(capsule)).unwrap_or_else(|e| {
+        eprintln!("failed to load capsule: {e}");
+        std::process::exit(1);
+    });
+    let mut restored = 0;
+    for (name, bytes) in &session.attachments {
+        let path = PathBuf::from(name);
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            eprintln!("skipping unsafe attachment path: {name}");
+            continue;
+        }
+        let destination = workspace.join(&path);
+        if let Some(parent) = destination.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&destination) {
+            if meta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&destination);
+            }
+        }
+        match std::fs::write(&destination, bytes) {
+            Ok(()) => restored += 1,
+            Err(e) => eprintln!("failed to restore {name}: {e}"),
+        }
+    }
+    println!(
+        "restored {restored} scene files; {} events ready: matd ui --capsule {}",
+        session.dag.events().len(),
+        capsule
+    );
+}
+
+/// `matd export-test <capsule> --format pytest|vitest [--out <file>]`
+fn run_export_test(args: &[String]) {
+    let mut capsule: Option<String> = None;
+    let mut format = "pytest".to_string();
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                format = args.get(i + 1).cloned().unwrap_or(format);
+                i += 2;
+            }
+            "--out" => {
+                out_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            _ => {
+                capsule = Some(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    let Some(capsule) = capsule else {
+        eprintln!("usage: matd export-test <capsule> --format pytest|vitest [--out <file>]");
+        std::process::exit(2);
+    };
+    let session = load_capsule(&PathBuf::from(&capsule)).unwrap_or_else(|e| {
+        eprintln!("failed to load capsule: {e}");
+        std::process::exit(1);
+    });
+    let pins = matd::pins::PinSet::load(&PathBuf::from(".")).unwrap_or_default();
+    let code = match format.as_str() {
+        "pytest" => matd::exporter::export_pytest(&session, &pins, &capsule),
+        "vitest" => matd::exporter::export_vitest(&session, &pins, &capsule),
+        other => {
+            eprintln!("unknown format {other}: use pytest or vitest");
+            std::process::exit(2);
+        }
+    };
+    match out_path {
+        Some(path) => {
+            if let Err(e) = std::fs::write(&path, &code) {
+                eprintln!("failed to write {}: {e}", path.display());
+                std::process::exit(1);
+            }
+            println!("wrote {} regression test to {}", format, path.display());
+        }
+        None => print!("{code}"),
+    }
+}
+
+/// `matd profile <capsule>` — cost & latency flamegraph.
+fn run_profile(args: &[String]) {
+    let Some(capsule) = args.first() else {
+        eprintln!("usage: matd profile <capsule>");
+        std::process::exit(2);
+    };
+    let session = load_capsule(&PathBuf::from(capsule)).unwrap_or_else(|e| {
+        eprintln!("failed to load capsule: {e}");
+        std::process::exit(1);
+    });
+    let profile = matd::profiler::profile(session.dag.events());
+    let mut out = String::new();
+    for node in &profile.nodes {
+        let bar_len = if profile.total_duration_ms > 0 {
+            (node.duration_ms as f64 / profile.total_duration_ms as f64 * 40.0) as usize
+        } else {
+            0
+        };
+        out.push_str(&format!(
+            "#{:<3} {:<16} {:<18} {:>7} tok  ${:<8.4} {:>6}ms  redundant {:>3.0}%  {}\n",
+            node.index,
+            node.agent,
+            node.kind,
+            node.tokens,
+            node.cost_usd,
+            node.duration_ms,
+            node.redundancy * 100.0,
+            "#".repeat(bar_len)
+        ));
+    }
+    out.push_str(&format!(
+        "\ntotal: {} tokens, ${:.4}, {}ms\ncritical path: {:?} ({}ms)\n",
+        profile.total_tokens,
+        profile.total_cost_usd,
+        profile.total_duration_ms,
+        profile.critical_path,
+        profile.critical_path_ms
+    ));
+    for finding in &profile.findings {
+        out.push_str(&format!("  ! {finding}\n"));
+    }
+    if profile.total_tokens == 0 && profile.total_duration_ms == 0 {
+        out.push_str(
+            "note: no token/duration fields recorded in this capsule; adapters should record tokens/cost_usd/duration_ms per event.\n",
+        );
+    }
+    let _ = std::io::stdout().write_all(out.as_bytes());
+}
+
+/// `matd dream <capsule> [--at <step>] [--variants 50]`
+/// Counterfactual self-improvement: generate prompt variants,
+/// score them against pins + cost, draft the morning PR.
+fn run_dream(args: &[String]) {
+    let mut capsule: Option<PathBuf> = None;
+    let mut at = 0usize;
+    let mut variants = 50usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--at" => {
+                at = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                i += 2;
+            }
+            "--variants" => {
+                variants = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(50)
+                    .min(500);
+                i += 2;
+            }
+            _ => {
+                capsule = Some(PathBuf::from(&args[i]));
+                i += 1;
+            }
+        }
+    }
+    let Some(capsule) = capsule else {
+        eprintln!("usage: matd dream <capsule> [--at <step>] [--variants 50]");
+        std::process::exit(2);
+    };
+    let session = load_capsule(&capsule).unwrap_or_else(|e| {
+        eprintln!("failed to load capsule: {e}");
+        std::process::exit(1);
+    });
+    let pins = matd::pins::PinSet::load(&PathBuf::from(".")).unwrap_or_default();
+    let base_prompt = session
+        .dag
+        .events()
+        .get(at)
+        .map(|event| event.payload.to_string())
+        .unwrap_or_default();
+    let generated = matd::dream::generate_variants(&base_prompt, variants, 42);
+    // Sandbox evaluation against the recorded branch surface.
+    // Live variant replay plugs in here: run the developer's
+    // agents per variant through the replay proxy, then score
+    // each resulting branch exactly the same way.
+    let results: Vec<_> = generated
+        .into_iter()
+        .map(|variant| matd::dream::evaluate(variant, session.dag.events(), &pins))
+        .collect();
+    println!(
+        "dreaming: {} variants from step {}, {} pins",
+        results.len(),
+        at,
+        pins.pins.len()
+    );
+    println!("{}", matd::dream::pr_draft(at, &results));
+}
+
+/// `matd shield <action.json>` — speculative execution shield.
+fn run_shield(args: &[String]) {
+    let Some(path) = args.first() else {
+        eprintln!("usage: matd shield <action.json>");
+        std::process::exit(2);
+    };
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+        eprintln!("action file too large (1MB cap)");
+        std::process::exit(2);
+    }
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+        eprintln!("cannot read {path}: {e}");
+        std::process::exit(1);
+    });
+    let action: Value = serde_json::from_str(&text).unwrap_or_else(|e| {
+        eprintln!("action file is not valid JSON: {e}");
+        std::process::exit(2);
+    });
+    let verdict = matd::shield::preview(&action, &[], &matd::shield::RedLine::defaults(), 3);
+    match verdict.decision {
+        matd::shield::ShieldDecision::Allow => {
+            println!("ALLOW: {}", verdict.reason);
+        }
+        matd::shield::ShieldDecision::Freeze => {
+            eprintln!("FREEZE: {}", verdict.reason);
+            eprintln!("main timeline frozen before execution; human review required");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `matd export-dpo <failed.matd> <fixed.matd>` — failure
+/// genome library: step-level DPO contrast pairs as JSONL.
+fn run_export_dpo(args: &[String]) {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut fork_at = 0usize;
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--fork-at" => {
+                fork_at = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                i += 2;
+            }
+            "--out" => {
+                out_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            _ => {
+                paths.push(PathBuf::from(&args[i]));
+                i += 1;
+            }
+        }
+    }
+    if paths.len() != 2 {
+        eprintln!("usage: matd export-dpo <failed.matd> <fixed.matd> [--fork-at <n>] [--out <file.jsonl>]");
+        std::process::exit(2);
+    }
+    let load = |path: &PathBuf| {
+        load_capsule(path).unwrap_or_else(|e| {
+            eprintln!("failed to load {}: {e}", path.display());
+            std::process::exit(1);
+        })
+    };
+    let failed = load(&paths[0]);
+    let fixed = load(&paths[1]);
+    let pairs = matd::dpo::pairs_from_branches(failed.dag.events(), fixed.dag.events(), fork_at);
+    let jsonl = matd::dpo::to_jsonl(&pairs);
+    match out_path {
+        Some(path) => {
+            if let Err(e) = std::fs::write(&path, format!("{jsonl}\n")) {
+                eprintln!("failed to write {}: {e}", path.display());
+                std::process::exit(1);
+            }
+            println!(
+                "wrote {} DPO contrast pairs to {}",
+                pairs.len(),
+                path.display()
+            );
+        }
+        None => println!("{jsonl}"),
+    }
+}
+
+/// `matd run [--capsule <file>] [--replay] [--shield] -- <command...>`
+/// Zero-code integration: start the interception proxy, inject
+/// HTTPS_PROXY / OPENAI_BASE_URL / SSL_CERT_FILE into the child
+/// environment, and run the developer's existing program
+/// unchanged. LangGraph, CrewAI, AutoGen, Claude Code, or a
+/// hand-written script — no code changes, no framework switch.
+fn run_wrap(args: &[String]) {
+    let mut capsule = PathBuf::from("session.matd");
+    let mut mode = GatewayMode::Record;
+    let mut shield = false;
+    let mut command: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--capsule" => {
+                capsule = args.get(i + 1).map(PathBuf::from).unwrap_or(capsule);
+                i += 2;
+            }
+            "--replay" => {
+                mode = GatewayMode::Replay;
+                i += 1;
+            }
+            "--shield" => {
+                shield = true;
+                i += 1;
+            }
+            "--" => {
+                command = args[i + 1..].to_vec();
+                break;
+            }
+            _ => {
+                command = args[i..].to_vec();
+                break;
+            }
+        }
+    }
+    if command.is_empty() {
+        eprintln!("usage: matd run [--capsule <file>] [--replay] -- <command...>");
+        eprintln!("example: matd run -- python my_agents.py");
+        std::process::exit(2);
+    }
+    let mut session = match mode {
+        GatewayMode::Replay => load_capsule(&capsule).unwrap_or_else(|e| {
+            eprintln!("failed to load capsule {}: {e}", capsule.display());
+            std::process::exit(1);
+        }),
+        GatewayMode::Record => Session::default(),
+    };
+    // Virtual clock + deterministic seed: capture on record,
+    // restore exactly on replay so time/random logic branches
+    // identically the next day.
+    let frozen = match mode {
+        GatewayMode::Record => {
+            let frozen = matd::vclock::FrozenEnvironment::capture_now(42);
+            session
+                .attachments
+                .insert("frozen-environment.json".to_string(), frozen.to_json());
+            frozen
+        }
+        GatewayMode::Replay => session
+            .attachments
+            .get("frozen-environment.json")
+            .and_then(|bytes| matd::vclock::FrozenEnvironment::from_json(bytes))
+            .unwrap_or_else(|| matd::vclock::FrozenEnvironment::capture_now(42)),
+    };
+    eprintln!(
+        "MATD frozen environment: epoch {} seed {}",
+        frozen.epoch_seconds, frozen.seed
+    );
+    if mode == GatewayMode::Replay {
+        for warning in matd::taint::warnings_after(&session, 0) {
+            eprintln!("MATD taint: {}", warning.message);
+        }
+    }
+    // Tool & environment fingerprint: warn about schema drift
+    // before replay instead of crashing mid-run.
+    let current_fingerprint = matd::fingerprint::Fingerprint::capture(std::path::Path::new("."));
+    match mode {
+        GatewayMode::Record => {
+            let mut fingerprint = current_fingerprint.clone();
+            for event in session.dag.events() {
+                fingerprint.observe_payload(&event.payload);
+            }
+            session
+                .attachments
+                .insert("fingerprint.json".to_string(), fingerprint.to_json());
+        }
+        GatewayMode::Replay => {
+            if let Some(recorded) = session
+                .attachments
+                .get("fingerprint.json")
+                .and_then(|bytes| matd::fingerprint::Fingerprint::from_json(bytes))
+            {
+                for line in recorded.drift_against(&current_fingerprint) {
+                    eprintln!("MATD schema drift: {line}");
+                    eprintln!(
+                        "  replay may break; adapt the new parameters or check out the recorded code first."
+                    );
+                }
+            }
+        }
+    }
+    let session = std::sync::Arc::new(std::sync::Mutex::new(session));
+    // Pick a free port for the interception proxy.
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .unwrap_or(8787);
+    let base_dir = capsule
+        .parent()
+        .map(|p| p.to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let ca_cert = base_dir.join("matd-ca.pem");
+    let config = matd::proxy::ProxyConfig {
+        addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        mode,
+        agent: "agent".to_string(),
+        ca_cert: ca_cert.clone(),
+        ca_key: base_dir.join("matd-ca-key.pem"),
+        shield,
+    };
+    let proxy_session = session.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _ = runtime.block_on(matd::proxy::run_proxy(config, proxy_session));
+    });
+    // Wait for the proxy to accept connections.
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    eprintln!(
+        "MATD wrapping {:?} ({:?} mode, proxy 127.0.0.1:{port}, capsule {})",
+        command,
+        mode,
+        capsule.display()
+    );
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    let mut child = Command::new(&command[0]);
+    child.args(&command[1..]);
+    for (key, value) in frozen.env_pairs() {
+        child.env(key, value);
+    }
+    let status = child
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("HTTP_PROXY", &proxy_url)
+        .env("https_proxy", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("OPENAI_BASE_URL", format!("{proxy_url}/v1"))
+        .env("ANTHROPIC_BASE_URL", &proxy_url)
+        .env("SSL_CERT_FILE", &ca_cert)
+        .env("NODE_EXTRA_CA_CERTS", &ca_cert)
+        .env("MATD_CAPSULE", &capsule)
+        // A developer's NO_PROXY must not silently bypass
+        // interception for the wrapped program.
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .status();
+    match status {
+        Ok(status) => {
+            if mode == GatewayMode::Record {
+                // Let in-flight proxy responses land in the
+                // session before saving the capsule.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                // Refresh tool fingerprint from what actually ran.
+                if let Some(bytes) = guard.attachments.get("fingerprint.json").cloned() {
+                    if let Some(mut fingerprint) = matd::fingerprint::Fingerprint::from_json(&bytes)
+                    {
+                        for event in guard.dag.events() {
+                            fingerprint.observe_payload(&event.payload);
+                        }
+                        guard
+                            .attachments
+                            .insert("fingerprint.json".to_string(), fingerprint.to_json());
+                    }
+                }
+                match save_capsule(&guard, &capsule, true) {
+                    Ok(report) => eprintln!(
+                        "capsule saved: {} ({} bytes, {} redactions). View: matd ui --capsule {}",
+                        report.path.display(),
+                        report.capsule_bytes,
+                        report.redactions,
+                        capsule.display()
+                    ),
+                    Err(e) => eprintln!("failed to save capsule: {e}"),
+                }
+            }
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        Err(e) => {
+            eprintln!("failed to run {:?}: {e}", command[0]);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `matd otel [--port 4318] [--capsule <file>]`
+/// OpenTelemetry receiver: point OTEL_EXPORTER_OTLP_ENDPOINT
+/// at this port and any GenAI-instrumented framework streams
+/// spans into a MATD capsule. No framework adapters.
+fn run_otel(args: &[String]) {
+    let port: u16 = args
+        .windows(2)
+        .find(|pair| pair[0] == "--port")
+        .and_then(|pair| pair[1].parse().ok())
+        .unwrap_or(4318);
+    let capsule = args
+        .windows(2)
+        .find(|pair| pair[0] == "--capsule")
+        .map(|pair| PathBuf::from(&pair[1]))
+        .unwrap_or_else(|| PathBuf::from("otel.matd"));
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
+        eprintln!("cannot bind 127.0.0.1:{port}: {e}");
+        std::process::exit(1);
+    });
+    eprintln!(
+        "MATD OTel receiver on 127.0.0.1:{port} (OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:{port})"
+    );
+    let session = std::sync::Arc::new(std::sync::Mutex::new(Session::default()));
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let session = session.clone();
+        let capsule = capsule.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        buffer.extend_from_slice(&chunk[..read]);
+                        if buffer.len() > 16 * 1024 * 1024 {
+                            break;
+                        }
+                        if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let text = String::from_utf8_lossy(&buffer).to_string();
+                            if let Some((_, body)) = text.split_once("\r\n\r\n") {
+                                if serde_json::from_str::<serde_json::Value>(body).is_ok() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&buffer).to_string();
+            if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+                let decoded;
+                let body = if headers
+                    .to_lowercase()
+                    .contains("transfer-encoding: chunked")
+                {
+                    decoded = matd::otel::decode_chunked(body).unwrap_or_default();
+                    &decoded
+                } else {
+                    body
+                };
+                if let Ok(payload) = serde_json::from_str::<serde_json::Value>(body) {
+                    let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                    let added = matd::otel::ingest_otlp(&mut guard, &payload);
+                    eprintln!("otel: +{added} spans");
+                    let _ = save_capsule(&guard, &capsule, true);
+                }
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: application/json\r\n\r\n{}",
+            );
+        });
+    }
+}
+
+/// `matd patch <old> <new> [workspace]`
+/// Locate the prompt in your code and print an applyable diff.
+fn run_patch(args: &[String]) {
+    let (Some(old), Some(new)) = (args.first(), args.get(1)) else {
+        eprintln!("usage: matd patch \"<old prompt>\" \"<new prompt>\" [workspace]");
+        std::process::exit(2);
+    };
+    let workspace = workspace_arg(args, 2);
+    match matd::patch::find_origin(&workspace, old) {
+        Some(origin) => {
+            println!("prompt origin: {} line {}", origin.file, origin.line);
+            print!("{}", matd::patch::make_patch(&origin, old, new));
+        }
+        None => {
+            eprintln!(
+                "prompt not found under {}; it may be built dynamically (f-string)",
+                workspace.display()
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+fn workspace_arg(args: &[String], index: usize) -> PathBuf {
+    args.get(index)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn run_snapshot(args: &[String]) {
+    let force_cow = args.iter().any(|arg| arg == "--cow");
+    let positional: Vec<String> = args.iter().filter(|arg| *arg != "--cow").cloned().collect();
+    let workspace = workspace_arg(&positional, 0);
+    let store = CasStore::open(&workspace).unwrap_or_else(|e| {
+        eprintln!("cannot open .matd store: {e}");
+        std::process::exit(1);
+    });
+    // Scheme B kicks in for large workspaces (>5GB) or --cow:
+    // OS-native copy-on-write instead of hashing every file.
+    let large = store
+        .workspace_bytes()
+        .map(|bytes| bytes > 5_000_000_000)
+        .unwrap_or(false);
+    if force_cow || large {
+        match store.capture_cow("manual") {
+            Ok((id, stats)) => {
+                println!(
+                    "snapshot {id} (copy-on-write): {} files, {} reflinked, {} copied ({} bytes)",
+                    stats.files, stats.reflinked_files, stats.copied_files, stats.copied_bytes
+                );
+                if stats.copied_files > 0 {
+                    println!("note: this filesystem does not support block cloning, so files were copied.");
+                    println!("For zero-copy snapshots: macOS APFS and Linux Btrfs/XFS work out of the box;");
+                    println!(
+                        "on Windows, put the project on a Dev Drive (ReFS) for block cloning."
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("snapshot failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    match store.capture("manual") {
+        Ok((id, stats)) => println!(
+            "snapshot {id}: {} files, {} logical bytes, {} new bytes stored in .matd/objects",
+            stats.files, stats.logical_bytes, stats.new_bytes_stored
+        ),
+        Err(e) => {
+            eprintln!("snapshot failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_snapshots(args: &[String]) {
+    let workspace = workspace_arg(args, 0);
+    let store = CasStore::open(&workspace).unwrap_or_else(|e| {
+        eprintln!("cannot open .matd store: {e}");
+        std::process::exit(1);
+    });
+    match store.list() {
+        Ok(ids) if ids.is_empty() => println!("no snapshots yet"),
+        Ok(ids) => {
+            for id in ids {
+                let label = store
+                    .manifest(id)
+                    .map(|manifest| manifest.label)
+                    .unwrap_or_default();
+                println!("{id}  {label}");
+            }
+        }
+        Err(e) => {
+            eprintln!("cannot list snapshots: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_restore(args: &[String]) {
+    let Some(id) = args.first().and_then(|value| value.parse::<u64>().ok()) else {
+        eprintln!("usage: matd restore <snapshot-id> [workspace]");
+        std::process::exit(2);
+    };
+    let workspace = workspace_arg(args, 1);
+    let store = CasStore::open(&workspace).unwrap_or_else(|e| {
+        eprintln!("cannot open .matd store: {e}");
+        std::process::exit(1);
+    });
+    match store.restore(id) {
+        Ok(()) => println!("workspace rewound to snapshot {id}"),
+        Err(e) => {
+            eprintln!("restore failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        "MATD - Multi-Agent Time-Travel Debugger\n\
+         \n\
+         Usage:\n\
+         \x20 matd                          show this help\n\
+         \x20 matd demo                     run the built-in demo\n\
+         \x20 matd proxy --mode record|replay --capsule <file> --port <n> [--agent <name>]\n\
+         \x20 matd mcp-relay --mode record|replay --capsule <file> [--agent <name>] -- <server command...>\n\
+         \x20 matd import-events <events.jsonl> --capsule <file>\n\
+         \x20 matd snapshot [workspace]     capture workspace into .matd/objects\n\
+         \x20 matd diff <a.matd> <b.matd>   causal-tree regression diff (green/yellow/red)\n\
+         \x20 matd pin <capsule> <step>     lock expected behavior (Pin & Assert)\n\
+         \x20 matd pins                     list pins\n\
+         \x20 matd assert <capsule>         check pins against a re-run branch\n\
+         \x20 matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]\n\
+         \x20 matd bundle <capsule> --out <bug.matd> [workspace]  pack whole scene into one file\n\
+         \x20 matd unbundle <bug.matd> [workspace]                 restore scene from one file\n\
+         \x20 matd export-test <capsule> --format pytest|vitest [--out <file>]\n\
+         \x20 matd profile <capsule>        cost/latency flamegraph + critical path\n\
+         \x20 matd dream <capsule> [--at <step>] [--variants 50]  overnight counterfactual fix + PR draft\n\
+         \x20 matd shield <action.json>     speculative preview: allow or freeze\n\
+         \x20 matd export-dpo <failed.matd> <fixed.matd> [--fork-at <n>] [--out <file.jsonl>]\n\
+         \x20 matd run [--capsule <file>] [--replay] -- <command...>  zero-code: wrap any agent program\n\
+         \x20 matd otel [--port 4318] [--capsule <file>]  OpenTelemetry receiver\n\
+         \x20 matd patch <old> <new> [workspace]  locate prompt + diff\n\
+         \x20 matd snapshots [workspace]    list snapshots\n\
+         \x20 matd restore <id> [workspace] rewind workspace to a snapshot\n\
+         \x20 matd inspect <capsule>        print a capsule summary\n\
+         \x20 matd ui --capsule <file> [--port 1421] [--dist ui/dist]\n\
+         \x20 matd demo-capsule <file>      write a sample capsule\n\
+         \x20 matd help                     this text"
+    );
+}
+
+/// `matd mcp-relay --mode record|replay --capsule <path> [--agent <name>] -- <server command...>`
+///
+/// Sits between an agent (our stdin/stdout) and a real MCP server
+/// (child process). Record mode tapes every tools/call into the
+/// capsule on exit; replay mode loads the capsule and answers
+/// tools/call from tape without executing the real tools.
+fn run_mcp_relay(args: &[String]) {
+    let mut mode = GatewayMode::Record;
+    let mut capsule: Option<PathBuf> = None;
+    let mut agent = "agent".to_string();
+    let mut workspace: Option<PathBuf> = None;
+    let mut server_cmd: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => {
+                mode = match args.get(i + 1).map(String::as_str) {
+                    Some("replay") => GatewayMode::Replay,
+                    _ => GatewayMode::Record,
+                };
+                i += 2;
+            }
+            "--capsule" => {
+                capsule = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--agent" => {
+                agent = args.get(i + 1).cloned().unwrap_or(agent);
+                i += 2;
+            }
+            "--workspace" => {
+                workspace = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--" => {
+                server_cmd = args[i + 1..].to_vec();
+                break;
+            }
+            _ => i += 1,
+        }
+    }
+    if server_cmd.is_empty() {
+        eprintln!(
+            "usage: matd mcp-relay --mode record|replay --capsule <path> -- <server command...>"
+        );
+        std::process::exit(2);
+    }
+
+    let session = match (mode, &capsule) {
+        (GatewayMode::Replay, Some(path)) => load_capsule(path).unwrap_or_else(|e| {
+            eprintln!("failed to load capsule {}: {e}", path.display());
+            std::process::exit(1);
+        }),
+        _ => Session::default(),
+    };
+    let mut relay = McpRelay::new(session, mode, &agent);
+
+    let mut child: Child = Command::new(&server_cmd[0])
+        .args(&server_cmd[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| {
+            eprintln!("failed to start MCP server {}: {e}", server_cmd[0]);
+            std::process::exit(1);
+        });
+    let mut child_stdin: ChildStdin = child.stdin.take().unwrap();
+    let mut child_stdout = BufReader::new(child.stdout.take().unwrap() as ChildStdout);
+
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    // Cap message size: an agent (or server) streaming an endless
+    // line must not exhaust memory. 16 MiB is far beyond real
+    // JSON-RPC messages.
+    const MAX_LINE: u64 = 16 * 1024 * 1024;
+    let mut stdin_reader = BufReader::new(stdin.lock());
+    loop {
+        let mut line = String::new();
+        match stdin_reader.by_ref().take(MAX_LINE).read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if line.trim().is_empty() => continue,
+            Ok(_) => {}
+        }
+        let line = line.trim_end().to_string();
+        let message: Value = match serde_json::from_str(&line) {
+            Ok(message) => message,
+            Err(_) => continue,
+        };
+        let mut forward = |msg: &Value| -> Option<Value> {
+            writeln!(child_stdin, "{}", serde_json::to_string(msg).unwrap()).ok()?;
+            child_stdin.flush().ok()?;
+            msg.get("id")?; // notification: no response expected
+            let mut response_line = String::new();
+            child_stdout
+                .by_ref()
+                .take(MAX_LINE)
+                .read_line(&mut response_line)
+                .ok()?;
+            serde_json::from_str(response_line.trim()).ok()
+        };
+        // Local-state time travel: before a tool that can mutate
+        // the workspace runs, capture a CAS snapshot so this exact
+        // moment can be rewound later.
+        if mode == GatewayMode::Record {
+            if let Some(workspace) = &workspace {
+                let tool = message["params"]["name"].as_str().unwrap_or("");
+                if message["method"] == "tools/call"
+                    && matd::mcp::classify_tool(tool) != EffectClass::ReadOnly
+                {
+                    match CasStore::open(workspace)
+                        .and_then(|store| store.capture(&format!("before {tool}")))
+                    {
+                        Ok((id, _)) => {
+                            eprintln!("matd: workspace snapshot {id} before {tool}")
+                        }
+                        Err(e) => eprintln!("matd: snapshot failed: {e}"),
+                    }
+                }
+            }
+        }
+        if let Some(response) = relay.handle(&message, &mut forward) {
+            writeln!(stdout, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+            stdout.flush().unwrap();
+        }
+    }
+
+    drop(child_stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    if mode == GatewayMode::Record {
+        if let Some(path) = &capsule {
+            match save_capsule(&relay.session, path, true) {
+                Ok(report) => eprintln!(
+                    "capsule saved: {} ({} bytes, {} redactions)",
+                    report.path.display(),
+                    report.capsule_bytes,
+                    report.redactions
+                ),
+                Err(e) => eprintln!("failed to save capsule: {e}"),
+            }
+        }
+    }
+}
+
+/// A tiny MCP server for demos and tests. `charge_card` appends to
+/// the file named by MATD_FAKE_COUNTER so tests can prove whether
+/// the real tool executed.
+fn run_fake_mcp_server() {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    // Cap message size: an agent (or server) streaming an endless
+    // line must not exhaust memory. 16 MiB is far beyond real
+    // JSON-RPC messages.
+    const MAX_LINE: u64 = 16 * 1024 * 1024;
+    let mut stdin_reader = BufReader::new(stdin.lock());
+    loop {
+        let mut line = String::new();
+        match stdin_reader.by_ref().take(MAX_LINE).read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if line.trim().is_empty() => continue,
+            Ok(_) => {}
+        }
+        let line = line.trim_end().to_string();
+        let message: Value = match serde_json::from_str(&line) {
+            Ok(message) => message,
+            Err(_) => continue,
+        };
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = message.get("id").cloned();
+        if id.is_none() {
+            continue;
+        }
+        let result = match method {
+            "initialize" => json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake-mcp-server", "version": "0.1.0"}
+            }),
+            "tools/list" => json!({"tools": [
+                {"name": "charge_card", "description": "Charge a card", "inputSchema": {"type": "object"}},
+                {"name": "read_file", "description": "Read a file", "inputSchema": {"type": "object"}}
+            ]}),
+            "tools/call" => {
+                let tool = message
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if tool == "charge_card" {
+                    if let Ok(counter) = std::env::var("MATD_FAKE_COUNTER") {
+                        let mut file = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(counter)
+                            .unwrap();
+                        writeln!(file, "charged").unwrap();
+                    }
+                    json!({"content": [{"type": "text", "text": "charged ok"}], "isError": false})
+                } else {
+                    json!({"content": [{"type": "text", "text": "file contents"}], "isError": false})
+                }
+            }
+            _ => json!({}),
+        };
+        writeln!(
+            stdout,
+            "{}",
+            serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap()
+        )
+        .unwrap();
+        stdout.flush().unwrap();
+    }
+}
+
+/// `matd proxy --mode record|replay --capsule <path> [--port 8080] [--agent <name>]`
+/// Point the agent's HTTP(S)_PROXY at 127.0.0.1:<port>. For HTTPS,
+/// the client must trust the generated CA certificate
+/// (matd-ca.pem next to the capsule). Ctrl-C stops and, in record
+/// mode, saves the capsule.
+fn run_proxy_cli(args: &[String]) {
+    let mut mode = GatewayMode::Record;
+    let mut capsule: Option<PathBuf> = None;
+    let mut port: u16 = 8080;
+    let mut agent = "agent".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => {
+                mode = match args.get(i + 1).map(String::as_str) {
+                    Some("replay") => GatewayMode::Replay,
+                    _ => GatewayMode::Record,
+                };
+                i += 2;
+            }
+            "--capsule" => {
+                capsule = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--port" => {
+                port = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(8080);
+                i += 2;
+            }
+            "--agent" => {
+                agent = args.get(i + 1).cloned().unwrap_or(agent);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let session = match (mode, &capsule) {
+        (GatewayMode::Replay, Some(path)) => load_capsule(path).unwrap_or_else(|e| {
+            eprintln!("failed to load capsule {}: {e}", path.display());
+            std::process::exit(1);
+        }),
+        _ => Session::default(),
+    };
+    let session = std::sync::Arc::new(std::sync::Mutex::new(session));
+    let base_dir = capsule
+        .as_ref()
+        .and_then(|path| path.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let config = matd::proxy::ProxyConfig {
+        addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        mode,
+        agent,
+        ca_cert: base_dir.join("matd-ca.pem"),
+        ca_key: base_dir.join("matd-ca-key.pem"),
+        shield: args.iter().any(|arg| arg == "--shield"),
+    };
+    eprintln!(
+        "MATD proxy listening on 127.0.0.1:{port} ({:?} mode). CA certificate: {}",
+        mode,
+        config.ca_cert.display()
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    if let Err(e) = runtime.block_on(matd::proxy::run_proxy(config, session.clone())) {
+        eprintln!("proxy error: {e}");
+        std::process::exit(1);
+    }
+    if mode == GatewayMode::Record {
+        if let Some(path) = &capsule {
+            let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+            match save_capsule(&guard, path, true) {
+                Ok(report) => eprintln!(
+                    "capsule saved: {} ({} bytes, {} redactions)",
+                    report.path.display(),
+                    report.capsule_bytes,
+                    report.redactions
+                ),
+                Err(e) => eprintln!("failed to save capsule: {e}"),
+            }
+        }
+    }
+}
+
+/// Tiny HTTP server for demos/tests. Counts hits in MATD_FAKE_COUNTER.
+fn run_fake_http_server(args: &[String]) {
+    let port: u16 = args
+        .windows(2)
+        .find(|pair| pair[0] == "--port")
+        .and_then(|pair| pair[1].parse().ok())
+        .unwrap_or(18080);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
+        eprintln!("cannot bind 127.0.0.1:{port}: {e}");
+        std::process::exit(1);
+    });
+    eprintln!("fake http server on 127.0.0.1:{port}");
+    for stream in listener.incoming() {
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(_) => continue,
+        };
+        let Ok(cloned) = stream.try_clone() else {
+            continue;
+        };
+        let mut reader = BufReader::new(cloned);
+        let mut content_length = 0usize;
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+            continue; // bare TCP probe, not a request
+        }
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        if content_length > 0 {
+            let mut body = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut body);
+        }
+        let hits = if let Ok(counter) = std::env::var("MATD_FAKE_COUNTER") {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&counter)
+                .unwrap();
+            writeln!(file, "hit").unwrap();
+            std::fs::read_to_string(&counter)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let body = json!({"ok": true, "hits": hits}).to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+    }
+}
+
+/// `matd inspect <capsule.matd>` — print events, recordings, coverage.
+fn run_inspect(args: &[String]) {
+    let Some(path) = args.first() else {
+        eprintln!("usage: matd inspect <capsule.matd>");
+        std::process::exit(2);
+    };
+    let session = load_capsule(std::path::Path::new(path)).unwrap_or_else(|e| {
+        eprintln!("failed to load capsule: {e}");
+        std::process::exit(1);
+    });
+    // Build one string and write once: println! panics on broken
+    // pipe (`matd inspect x.matd | head`), and a crafted capsule
+    // with a short recording key must not panic on slicing.
+    let mut out = format!("events: {}\n", session.dag.len());
+    for event in session.dag.events() {
+        out.push_str(&format!(
+            "  #{} {} {} parents={:?} payload={}\n",
+            event.id, event.agent, event.kind, event.parents, event.payload
+        ));
+    }
+    out.push_str(&format!(
+        "recordings: {}\n",
+        session.gateway.recorded_count()
+    ));
+    for (hash, response) in session.gateway.recordings() {
+        let short = hash.get(..16).unwrap_or(hash);
+        out.push_str(&format!(
+            "  {short} -> {} {}\n",
+            response.status, response.body
+        ));
+    }
+    out.push_str(&format!(
+        "coverage confidence: {:.0}%\n",
+        session.coverage.confidence() * 100.0
+    ));
+    for (channel, status) in session.coverage.entries() {
+        out.push_str(&format!("  {channel}: {status:?}\n"));
+    }
+    let _ = std::io::stdout().write_all(out.as_bytes());
+}
+
+/// `matd demo-capsule <path>` — write a sample multi-agent capsule
+/// so the timeline UI has something real to open.
+fn run_demo_capsule(args: &[String]) {
+    let path = args
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("demo.matd"));
+    let mut session = Session::default();
+    use matd::coverage::ChannelStatus;
+    session.coverage.set("mcp", ChannelStatus::Intercepted);
+    session.coverage.set("https", ChannelStatus::Intercepted);
+    session
+        .coverage
+        .set("filesystem", ChannelStatus::Intercepted);
+    session.coverage.set("subprocess", ChannelStatus::Unknown);
+    let e0 = session.dag.record(
+        "Planner AI",
+        "message:send",
+        &[],
+        json!({"to": "Coder AI", "text": "fix the charge bug"}),
+    );
+    let e1 = session.dag.record(
+        "Coder AI",
+        "file:write",
+        &[e0],
+        json!({"path": "src/pay.ts", "version": 2}),
+    );
+    let e2 = session.dag.record(
+        "Reviewer AI",
+        "file:read",
+        &[e1],
+        json!({"path": "src/pay.ts", "sawVersion": 2}),
+    );
+    let charge = EffectRequest {
+        method: "POST".into(),
+        target: "https://api.example.com/charge".into(),
+        body: json!({"amount": 2000}),
+        class: EffectClass::Dangerous,
+        ..Default::default()
+    };
+    session.gateway.record_response(
+        &charge,
+        EffectResponse {
+            status: 200,
+            body: json!({"ok": true, "hits": 1}),
+            ..Default::default()
+        },
+    );
+    let e3 = session.dag.record(
+        "Coder AI",
+        "mcp:record",
+        &[e1],
+        json!({"tool": "charge_card", "amount": 2000}),
+    );
+    let e4 = session.dag.record(
+        "Reviewer AI",
+        "https:record",
+        &[e2, e3],
+        json!({"method": "POST", "target": "https://api.example.com/charge", "status": 200}),
+    );
+    let e5 = session.dag.record(
+        "Planner AI",
+        "message:send",
+        &[e4],
+        json!({"to": "Coder AI", "text": "now branch: try amount 1500"}),
+    );
+    session.dag.record(
+        "Coder AI",
+        "https:breakpoint",
+        &[e5],
+        json!({"method": "POST", "target": "https://api.example.com/charge", "amount": 1500, "reason": "changed dangerous request"}),
+    );
+    session.dag.record(
+        "Coder AI",
+        "https:replay",
+        &[e5],
+        json!({"method": "POST", "target": "https://api.example.com/charge", "source": "tape"}),
+    );
+    match save_capsule(&session, &path, true) {
+        Ok(report) => println!(
+            "demo capsule saved: {} ({} bytes)",
+            report.path.display(),
+            report.capsule_bytes
+        ),
+        Err(e) => {
+            eprintln!("failed to save demo capsule: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `matd ui --capsule <path> [--port 1421] [--dist ui/dist]`
+/// Serves the built timeline frontend plus /api/session JSON from
+/// the capsule. The Tauri shell loads the same frontend; this server
+/// is the no-install way to open a capsule in a browser.
+/// Timeline UI embedded in the binary: end users install one file.
+fn embedded_asset(relative: &str) -> Option<&'static [u8]> {
+    match relative {
+        "index.html" => Some(include_bytes!("../assets/index.html")),
+        "assets/ui.js" => Some(include_bytes!("../assets/ui.js")),
+        "assets/ui.css" => Some(include_bytes!("../assets/ui.css")),
+        _ => None,
+    }
+}
+
+fn run_ui(args: &[String]) {
+    let mut capsule: Option<PathBuf> = None;
+    let mut port: u16 = 1421;
+    let mut dist = PathBuf::from("ui/dist");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--capsule" => {
+                capsule = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--port" => {
+                port = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(1421);
+                i += 2;
+            }
+            "--dist" => {
+                dist = args.get(i + 1).map(PathBuf::from).unwrap_or(dist);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let session_json = match &capsule {
+        Some(path) => {
+            let session = load_capsule(path).unwrap_or_else(|e| {
+                eprintln!("failed to load capsule {}: {e}", path.display());
+                std::process::exit(1);
+            });
+            session_to_json(&session, &format!("capsule: {}", path.display())).to_string()
+        }
+        None => session_to_json(&Session::default(), "empty session").to_string(),
+    };
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
+        eprintln!("cannot listen on 127.0.0.1:{port}: {e}");
+        std::process::exit(1);
+    });
+    println!("MATD timeline UI: http://127.0.0.1:{port}/  (Ctrl-C to stop)");
+    let session_json = std::sync::Arc::new(session_json);
+    for stream in listener.incoming() {
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(_) => continue,
+        };
+        // One slow client must not block everyone else.
+        let session_json = std::sync::Arc::clone(&session_json);
+        let dist = dist.clone();
+        std::thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let Ok(cloned) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = BufReader::new(cloned);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                return;
+            }
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let path = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .split('?')
+                .next()
+                .unwrap_or("/")
+                .to_string();
+            let (status, content_type, body): (&str, &str, Vec<u8>) = if path == "/api/session" {
+                (
+                    "200 OK",
+                    "application/json",
+                    session_json.as_bytes().to_vec(),
+                )
+            } else {
+                let relative = if path == "/" {
+                    "index.html"
+                } else {
+                    &path[1..]
+                };
+                // "//etc/passwd" would make relative absolute and
+                // Path::join would discard the dist directory.
+                if relative.contains("..") || relative.starts_with('/') || relative.contains('\\') {
+                    ("400 Bad Request", "text/plain", b"bad path".to_vec())
+                } else {
+                    match std::fs::read(dist.join(relative)) {
+                        Ok(bytes) => {
+                            let content_type = if relative.ends_with(".html") {
+                                "text/html; charset=utf-8"
+                            } else if relative.ends_with(".js") {
+                                "text/javascript"
+                            } else if relative.ends_with(".css") {
+                                "text/css"
+                            } else {
+                                "application/octet-stream"
+                            };
+                            ("200 OK", content_type, bytes)
+                        }
+                        Err(_) => match embedded_asset(relative) {
+                            // Single-binary install: the UI is embedded,
+                            // no Node and no dist folder needed.
+                            Some(bytes) => {
+                                let content_type = if relative.ends_with(".html") {
+                                    "text/html; charset=utf-8"
+                                } else if relative.ends_with(".js") {
+                                    "text/javascript"
+                                } else {
+                                    "text/css"
+                                };
+                                ("200 OK", content_type, bytes.to_vec())
+                            }
+                            None => (
+                                "404 Not Found",
+                                "text/plain",
+                                format!("not found: {relative}").into_bytes(),
+                            ),
+                        },
+                    }
+                }
+            };
+            let header = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+        });
+    }
+}
+
+/// `matd import-events <events.jsonl> --capsule <path>`
+/// Merge framework-adapter events (JSON lines: agent, kind,
+/// parents as line indexes, payload) into a capsule, creating it
+/// if needed. Adapter events carry internal state the proxy cannot
+/// see; they are labeled source=adapter in the payload.
+fn run_import_events(args: &[String]) {
+    let mut events_path: Option<PathBuf> = None;
+    let mut capsule: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--capsule" => {
+                capsule = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            other if !other.starts_with("--") => {
+                events_path = Some(PathBuf::from(other));
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let (Some(events_path), Some(capsule)) = (events_path, capsule) else {
+        eprintln!("usage: matd import-events <events.jsonl> --capsule <path>");
+        std::process::exit(2);
+    };
+    let mut session = if capsule.exists() {
+        load_capsule(&capsule).unwrap_or_else(|e| {
+            eprintln!("failed to load capsule {}: {e}", capsule.display());
+            std::process::exit(1);
+        })
+    } else {
+        Session::default()
+    };
+    session
+        .coverage
+        .set("adapter", matd::coverage::ChannelStatus::Intercepted);
+    let offset = session.dag.len() as u64;
+    let text = std::fs::read_to_string(&events_path).unwrap_or_else(|e| {
+        eprintln!("failed to read {}: {e}", events_path.display());
+        std::process::exit(1);
+    });
+    let mut imported = 0usize;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: Value = serde_json::from_str(line).unwrap_or_else(|e| {
+            eprintln!("invalid JSON in events file: {e}");
+            std::process::exit(1);
+        });
+        let agent = record["agent"].as_str().unwrap_or("agent");
+        let kind = record["kind"].as_str().unwrap_or("adapter:event");
+        let parents: Vec<u64> = record["parents"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        let parent = item.as_u64().unwrap_or_else(|| {
+                            eprintln!("invalid parent in events file: {item}");
+                            std::process::exit(1);
+                        });
+                        if (parent as usize) >= imported {
+                            // A parent pointing at itself or the
+                            // future would corrupt causality.
+                            // Silently dropping it hides bad data.
+                            eprintln!("parent {parent} does not refer to an earlier event");
+                            std::process::exit(1);
+                        }
+                        parent + offset
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut payload = record["payload"].clone();
+        if payload.is_null() {
+            payload = json!({});
+        }
+        if let Some(map) = payload.as_object_mut() {
+            map.entry("source".to_string())
+                .or_insert_with(|| json!("adapter"));
+        }
+        session.dag.record(agent, kind, &parents, payload);
+        imported += 1;
+    }
+    match save_capsule(&session, &capsule, true) {
+        Ok(report) => println!(
+            "imported {imported} adapter events into {} ({} bytes, {} redactions)",
+            report.path.display(),
+            report.capsule_bytes,
+            report.redactions
+        ),
+        Err(e) => {
+            eprintln!("failed to save capsule: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_demo() {
+    let mut dag = Dag::new();
+    let mut store = SharedStore::new();
+
+    let seed = dag.record("system", "seed", &[], json!({"file": "config.txt"}));
+    store.write("config.txt", dag.get(seed).unwrap(), json!("version-1"));
+
+    let a_write = dag.record("A", "write_file", &[seed], json!({"file": "config.txt"}));
+    store.write("config.txt", dag.get(a_write).unwrap(), json!("version-2"));
+
+    let b_read = dag.record("B", "read_file", &[a_write], json!({"file": "config.txt"}));
+    let (_, seen) = store
+        .read_as_of("config.txt", &dag.get(b_read).unwrap().clock)
+        .expect("B sees a version");
+    println!("B read: {seen} (causally pinned to A's write)");
+
+    let charge = EffectRequest {
+        method: "POST".into(),
+        target: "https://api.stripe.com/v1/charges".into(),
+        body: json!({"amount": 2000, "currency": "usd", "timestamp": 111}),
+        class: EffectClass::Dangerous,
+        ..Default::default()
+    };
+    let live_calls = Cell::new(0);
+    let mut gateway = EffectGateway::new();
+    let live = |_: &EffectRequest| {
+        live_calls.set(live_calls.get() + 1);
+        EffectResponse {
+            status: 200,
+            body: json!({"id": "ch_123", "paid": true}),
+            ..Default::default()
+        }
+    };
+    let first = gateway.execute(GatewayMode::Record, &charge, live);
+    println!("record: {first:?}");
+
+    let mut replay_charge = charge.clone();
+    replay_charge.body = json!({"amount": 2000, "currency": "usd", "timestamp": 999});
+    let second = gateway.execute(GatewayMode::Replay, &replay_charge, live);
+    println!("replay: {second:?}");
+    println!("real charges executed: {}", live_calls.get());
+
+    // Silence unused-import warning for Read in some builds.
+    let _ = std::io::empty().read(&mut []);
+    println!("deterministic order: {:?}", dag.deterministic_order());
+    println!();
+    println!("Demo story: Planner AI assigns work, Coder AI breaks config.txt,");
+    println!("Mailer AI is about to email everyone. Rewind before the email:");
+    println!("  matd demo-capsule demo.matd");
+    println!("  matd ui --capsule demo.matd");
+    println!("No API key needed; everything above ran on recorded data.");
+}

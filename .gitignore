@@ -1,0 +1,15 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+*.matd
+.env
+
+/ui/node_modules
+/ui/dist
+/src-tauri/target
+/src-tauri/gen
+dist-release/
+matd-ca.pem
+matd-ca-key.pem
+.matd/
