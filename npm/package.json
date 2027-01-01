@@ -1,6 +1,6 @@
 {
   "name": "@alen1115/matd",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Rewind your AI agents. Never charge twice. Local-first multi-agent time-travel debugger. Written by Muse.",
   "license": "Apache-2.0",
   "homepage": "https://github.com/Alen1115/multi-agent-time-travel-debugger",
