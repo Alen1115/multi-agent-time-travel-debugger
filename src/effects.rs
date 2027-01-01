@@ -162,6 +162,13 @@ fn canonicalize_inner(value: &Value, top_level: bool) -> Value {
             // 2000, 2000.0 and 2e3 are the same amount; without
             // normalization they hash differently and replay
             // breakpoint-spams on a request that did not change.
+            // Integers must NOT round-trip through f64: 2^53+1
+            // rounds to 2^53, so two different amounts/ids would
+            // collide into one semantic hash and replay each
+            // other's recorded response.
+            if number.is_i64() || number.is_u64() {
+                return Value::Number(number.clone());
+            }
             if let Some(float) = number.as_f64() {
                 if float.fract() == 0.0 && float.abs() <= 9_007_199_254_740_992.0 {
                     return Value::Number((float as i64).into());
@@ -206,14 +213,49 @@ pub fn normalize_percent(text: &str) -> String {
 }
 
 fn normalize_target(target: &str) -> String {
-    let target = &normalize_percent(target);
+    let target = normalize_percent(target);
+    // For http(s) URLs, scheme and host are case-insensitive,
+    // the default port is implicit, and the fragment is never
+    // sent to the server. Without folding those, the same
+    // request written two ways breakpoint-spams replay. The
+    // path stays case-sensitive, and userinfo (which may carry
+    // a case-sensitive password) is left untouched.
+    let target = match target.split_once("://") {
+        Some((scheme, rest))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            let scheme = scheme.to_lowercase();
+            let rest = rest.split('#').next().unwrap_or(rest);
+            let (authority, path) = match rest.find('/') {
+                Some(index) => (&rest[..index], &rest[index..]),
+                None => match rest.find('?') {
+                    Some(index) => (&rest[..index], &rest[index..]),
+                    None => (rest, ""),
+                },
+            };
+            let (userinfo, host_port) = match authority.rsplit_once('@') {
+                Some((user, host)) => (Some(user), host),
+                None => (None, authority),
+            };
+            let default_port = if scheme == "https" { ":443" } else { ":80" };
+            let host_port = host_port
+                .strip_suffix(default_port)
+                .unwrap_or(host_port)
+                .to_lowercase();
+            match userinfo {
+                Some(user) => format!("{scheme}://{user}@{host_port}{path}"),
+                None => format!("{scheme}://{host_port}{path}"),
+            }
+        }
+        _ => target,
+    };
     match target.split_once('?') {
         Some((base, query)) => {
             let mut params: Vec<&str> = query.split('&').filter(|p| !p.is_empty()).collect();
             params.sort();
             format!("{base}?{}", params.join("&"))
         }
-        None => target.to_string(),
+        None => target,
     }
 }
 
@@ -360,8 +402,13 @@ impl EffectGateway {
         match decision {
             BreakpointDecision::AllowLive => {
                 let response = live(request);
-                self.recordings
-                    .insert(semantic_hash(request), response.clone());
+                let hash = semantic_hash(request);
+                // Keep the exact-hash side table in step, or
+                // the next replay of this very request is
+                // misreported as a fuzzy match.
+                self.exact_hashes
+                    .insert(hash.clone(), exact_body_hash(request));
+                self.recordings.insert(hash, response.clone());
                 EffectOutcome::Live(response)
             }
             BreakpointDecision::Mock(response) => EffectOutcome::Replayed(response),

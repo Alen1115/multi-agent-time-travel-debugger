@@ -39,8 +39,28 @@ pub fn clone_file(source: &Path, destination: &Path) -> io::Result<CloneOutcome>
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
+    // Cloning a file onto itself must never reach the copy
+    // fallback, which removes the destination first — that
+    // would delete the source and then fail to copy it.
+    if let (Ok(src), Ok(dst)) = (fs::canonicalize(source), fs::canonicalize(destination)) {
+        if src == dst {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "clone source and destination are the same file",
+            ));
+        }
+    }
     match try_cow_clone(source, destination) {
-        Ok(()) => Ok(CloneOutcome::Reflinked),
+        Ok(()) => {
+            // A reflink is a brand-new inode with default
+            // permissions; without this the executable bit (and
+            // any restrictive mode) is silently lost, unlike
+            // the copy fallback which preserves it.
+            if let Ok(meta) = fs::metadata(source) {
+                let _ = fs::set_permissions(destination, meta.permissions());
+            }
+            Ok(CloneOutcome::Reflinked)
+        }
         Err(_) => {
             // Remove any partial destination the failed clone left.
             let _ = fs::remove_file(destination);
@@ -190,8 +210,28 @@ fn try_cow_clone(_source: &Path, _destination: &Path) -> io::Result<()> {
 /// filesystem allows and copying the rest. Symlinks are not
 /// followed, matching snapshot capture.
 pub fn clone_tree(source: &Path, destination: &Path) -> io::Result<TreeCloneStats> {
+    fs::create_dir_all(destination)?;
+    let source_canonical = fs::canonicalize(source)?;
+    let destination_canonical = fs::canonicalize(destination)?;
+    if source_canonical == destination_canonical {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "clone source and destination are the same directory",
+        ));
+    }
+    // A destination inside the source tree (snapshot into a
+    // subdir) must be excluded from the walk, or the clone
+    // recurses into itself until paths overflow. The reverse
+    // (source inside destination, e.g. restoring a snapshot
+    // stored under the workspace) is legitimate and not
+    // excluded.
+    let exclude = if destination_canonical.starts_with(&source_canonical) {
+        Some(destination_canonical)
+    } else {
+        None
+    };
     let mut stats = TreeCloneStats::default();
-    clone_tree_inner(source, source, destination, &mut stats)?;
+    clone_tree_inner(source, source, destination, exclude.as_deref(), &mut stats)?;
     Ok(stats)
 }
 
@@ -199,6 +239,7 @@ fn clone_tree_inner(
     root: &Path,
     dir: &Path,
     destination: &Path,
+    exclude: Option<&Path>,
     stats: &mut TreeCloneStats,
 ) -> io::Result<()> {
     fs::create_dir_all(destination)?;
@@ -206,6 +247,11 @@ fn clone_tree_inner(
         let entry = entry?;
         let path = entry.path();
         let file_type = entry.file_type()?;
+        if let Some(exclude) = exclude {
+            if fs::canonicalize(&path).is_ok_and(|canonical| canonical == exclude) {
+                continue;
+            }
+        }
         let relative = path
             .strip_prefix(root)
             .expect("walked under root")
@@ -230,7 +276,7 @@ fn clone_tree_inner(
             ) {
                 continue;
             }
-            clone_tree_inner(root, &path, destination, stats)?;
+            clone_tree_inner(root, &path, destination, exclude, stats)?;
         } else if file_type.is_file() {
             if crate::snapshot::is_secret_file(&entry.file_name().to_string_lossy()) {
                 continue;

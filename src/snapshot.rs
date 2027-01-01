@@ -139,6 +139,31 @@ fn stream_decompress_verified(object: &Path, temp: &Path, expected_hash: &str) -
     Ok(())
 }
 
+/// Decompress an object and check its hash without writing
+/// anything, so restore can prove every object is intact
+/// BEFORE it deletes or overwrites a single workspace file.
+fn verify_object(object: &Path, expected_hash: &str) -> io::Result<()> {
+    let input = fs::File::open(object)?;
+    let mut decoder = zstd::stream::read::Decoder::new(input)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = decoder.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if hasher.finalize().to_hex().to_string() != expected_hash {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("object {expected_hash} failed integrity check"),
+        ));
+    }
+    Ok(())
+}
+
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     collect_files_and_dirs(dir, out, &mut Vec::new())
 }
@@ -167,16 +192,85 @@ pub fn is_secret_file(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower == ".env"
         || lower.starts_with(".env.")
+        || lower == ".envrc"
         || lower.ends_with(".pem")
         || lower.ends_with(".key")
         || lower.ends_with(".p12")
         || lower.ends_with(".pfx")
+        || lower.ends_with(".ppk")
+        || lower.ends_with(".keystore")
+        || lower.ends_with(".jks")
         || lower.starts_with("id_rsa")
         || lower.starts_with("id_ed25519")
+        || lower.starts_with("id_ecdsa")
+        || lower.starts_with("id_dsa")
         || lower.starts_with("credentials")
+        || lower.contains("service-account")
+        || lower.contains("service_account")
         || lower == ".npmrc"
         || lower == ".pypirc"
+        || lower == ".netrc"
+        || lower == ".git-credentials"
+        || lower == "kubeconfig"
+        || lower.ends_with(".tfstate")
+        || lower.contains(".tfstate.")
         || lower == "matd-ca-key.pem"
+}
+
+/// A manifest path is safe to restore only as a plain relative
+/// path with '/' separators. Backslashes are rejected on every
+/// platform: captures always record '/', so a '\' can only be
+/// a crafted manifest trying to escape on Windows, where
+/// "..\\evil" is a parent traversal that '/'-splitting and
+/// Unix component checks both miss.
+fn manifest_path_unsafe(relative: &str) -> bool {
+    relative.is_empty()
+        || relative.contains('\\')
+        || Path::new(relative).is_absolute()
+        || relative
+            .split('/')
+            .any(|part| part == ".." || part.is_empty())
+}
+
+/// Refuse if any component of `workspace/relative` that
+/// already exists is a symlink: writing (or creating dirs)
+/// through it would land outside the workspace.
+/// A manifest where a file is also a directory ("a" as a file
+/// and "a/b" as a file, or "a" in both files and dirs) can
+/// only fail halfway through restore, after deletions.
+/// Detect it during pre-validation.
+fn manifest_paths_conflict<'a>(files: impl Iterator<Item = &'a String>, dirs: &[String]) -> bool {
+    let files: Vec<&String> = files.collect();
+    for (i, file) in files.iter().enumerate() {
+        if dirs.iter().any(|dir| dir == *file) {
+            return true;
+        }
+        if dirs.iter().any(|dir| dir.starts_with(&format!("{file}/"))) {
+            return true;
+        }
+        for other in &files[i + 1..] {
+            if other.starts_with(&format!("{file}/")) || file.starts_with(&format!("{other}/")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn restore_path_through_symlink(workspace: &Path, relative: &str) -> bool {
+    let mut cursor = workspace.to_path_buf();
+    for part in relative.split('/') {
+        if part == "." {
+            continue;
+        }
+        cursor.push(part);
+        if let Ok(meta) = fs::symlink_metadata(&cursor) {
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn ignore_patterns(workspace: &Path) -> Vec<String> {
@@ -290,20 +384,47 @@ impl SnapshotStore {
                 match &self.blob_dir {
                     Some(dir) => {
                         let blob_path = dir.join(&hash);
-                        fs::copy(&path, &blob_path)?;
-                        // The file may have changed while hashing;
-                        // a blob whose contents do not match its
-                        // name would poison every future restore.
-                        if hash_file_streaming(&blob_path)? != hash {
-                            let _ = fs::remove_file(&blob_path);
+                        // Copy to a temp name and publish by
+                        // rename: copying straight onto the blob
+                        // path truncates any blob another capture
+                        // already published under this hash.
+                        let temp = unique_temp(dir, &hash);
+                        let publish = (|| -> io::Result<()> {
+                            fs::copy(&path, &temp)?;
+                            // The file may have changed while
+                            // hashing; a blob whose contents do
+                            // not match its name would poison
+                            // every future restore.
+                            if hash_file_streaming(&temp)? != hash {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "file changed during snapshot capture; retry",
+                                ));
+                            }
+                            if blob_path.exists() {
+                                let _ = fs::remove_file(&temp);
+                                return Ok(());
+                            }
+                            fs::rename(&temp, &blob_path)
+                        })();
+                        if let Err(e) = publish {
+                            let _ = fs::remove_file(&temp);
+                            return Err(e);
+                        }
+                    }
+                    None => {
+                        let bytes = fs::read(&path)?;
+                        // Same check as the disk path: if the
+                        // file changed between hashing and
+                        // reading, storing these bytes under
+                        // the old hash poisons the blob store.
+                        if blake3::hash(&bytes).to_hex().to_string() != hash {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "file changed during snapshot capture; retry",
                             ));
                         }
-                    }
-                    None => {
-                        self.blobs.insert(hash.clone(), fs::read(&path)?);
+                        self.blobs.insert(hash.clone(), bytes);
                     }
                 }
             }
@@ -330,17 +451,58 @@ impl SnapshotStore {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "snapshot not found"))?;
         // Validate the whole manifest BEFORE deleting anything:
         // a bad manifest must not destroy the workspace first
-        // and fail second.
-        for relative in manifest.files.keys() {
-            if relative
-                .split('/')
-                .any(|part| part == ".." || part.is_empty())
-                || Path::new(relative).is_absolute()
-            {
+        // and fail second. That includes every blob being
+        // present and hash-intact, and no destination (file or
+        // directory) sitting behind a planted symlink.
+        if manifest_paths_conflict(manifest.files.keys(), &manifest.dirs) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot manifest has conflicting file/dir paths; workspace left untouched",
+            ));
+        }
+        for dir in &manifest.dirs {
+            if manifest_path_unsafe(dir) || restore_path_through_symlink(workspace, dir) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "snapshot path escapes workspace",
                 ));
+            }
+        }
+        for (relative, hash) in &manifest.files {
+            if manifest_path_unsafe(relative) || restore_path_through_symlink(workspace, relative) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "snapshot path escapes workspace",
+                ));
+            }
+            match self.blobs.get(hash) {
+                Some(bytes) => {
+                    if blake3::hash(bytes).to_hex().to_string() != *hash {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "snapshot blob failed integrity check; workspace left untouched",
+                        ));
+                    }
+                }
+                None => {
+                    let blob_path = self
+                        .blob_dir
+                        .as_ref()
+                        .map(|dir| dir.join(hash))
+                        .filter(|path| path.exists())
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                "blob missing; workspace left untouched",
+                            )
+                        })?;
+                    if hash_file_streaming(&blob_path)? != *hash {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "snapshot blob failed integrity check; workspace left untouched",
+                        ));
+                    }
+                }
             }
         }
         fs::create_dir_all(workspace)?;
@@ -357,36 +519,10 @@ impl SnapshotStore {
             }
         }
         for dir in &manifest.dirs {
-            if !dir.split('/').any(|part| part == ".." || part.is_empty()) {
-                fs::create_dir_all(workspace.join(dir))?;
-            }
+            fs::create_dir_all(workspace.join(dir))?;
         }
         for (relative, hash) in &manifest.files {
-            if relative
-                .split('/')
-                .any(|part| part == ".." || part.is_empty())
-                || Path::new(relative).is_absolute()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "snapshot path escapes workspace",
-                ));
-            }
             let destination = workspace.join(relative);
-            // Never write through a symlink: a planted link inside
-            // the workspace must not redirect a restore outside it.
-            let mut cursor = workspace.to_path_buf();
-            for part in relative.split('/') {
-                cursor.push(part);
-                if let Ok(meta) = fs::symlink_metadata(&cursor) {
-                    if meta.file_type().is_symlink() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "snapshot restore would write through a symlink",
-                        ));
-                    }
-                }
-            }
             if let Some(parent) = destination.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -405,7 +541,11 @@ impl SnapshotStore {
             #[cfg(unix)]
             if let Some(mode) = manifest.modes.get(relative) {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&destination, fs::Permissions::from_mode(*mode));
+                // Captures record mode & 0o777; a crafted
+                // manifest must not restore setuid/setgid/
+                // sticky bits (0o4755) onto a file.
+                let _ =
+                    fs::set_permissions(&destination, fs::Permissions::from_mode(*mode & 0o777));
             }
         }
         Ok(())
@@ -521,6 +661,12 @@ impl CasStore {
             let source = backup_path.as_deref().unwrap_or(&path);
             let hash = hash_file_streaming(source)?;
             let object = self.objects_dir().join(&hash);
+            if object.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("object path for {hash} is a directory; store is corrupt"),
+                ));
+            }
             if !object.exists() {
                 let temp = unique_temp(&self.objects_dir(), &hash);
                 let stored = stream_compress_verified(source, &temp, &hash);
@@ -560,13 +706,7 @@ impl CasStore {
         }
         let id = self.list()?.last().map_or(0, |last| last + 1);
         let manifest_path = self.snapshots_dir().join(format!("{id}.json"));
-        let temp = self.snapshots_dir().join(format!(".tmp-{id}.json"));
-        fs::write(
-            &temp,
-            serde_json::to_vec_pretty(&manifest)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-        )?;
-        fs::rename(&temp, &manifest_path)?;
+        self.write_manifest_atomic(id, &manifest_path, &manifest)?;
         Ok((id, stats))
     }
 
@@ -585,20 +725,66 @@ impl CasStore {
     /// Btrfs/XFS (FICLONE) and ReFS Dev Drive (block cloning)
     /// this is near-zero space and milliseconds; elsewhere it
     /// falls back to copying and reports that honestly.
+    /// Publish a manifest via a unique create_new temp file +
+    /// rename. A predictable temp name written with fs::write
+    /// follows a pre-planted symlink out of the store.
+    fn write_manifest_atomic(
+        &self,
+        id: u64,
+        manifest_path: &Path,
+        manifest: &CasManifest,
+    ) -> io::Result<()> {
+        let temp = unique_temp(&self.snapshots_dir(), &format!("manifest-{id}"));
+        let write = (|| -> io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            file.write_all(
+                &serde_json::to_vec_pretty(manifest)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            )?;
+            file.sync_all()
+        })();
+        if let Err(e) = write {
+            let _ = fs::remove_file(&temp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&temp, manifest_path) {
+            let _ = fs::remove_file(&temp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub fn capture_cow(&self, label: &str) -> io::Result<(u64, crate::cow::TreeCloneStats)> {
         let id = self.list()?.last().map_or(0, |last| last + 1);
         let destination = self.workspace.join(format!(".matd/cow/{id}"));
         fs::create_dir_all(destination.parent().expect("cow parent"))?;
-        let stats = crate::cow::clone_tree(&self.workspace, &destination)?;
+        // This id has no manifest yet, so anything already in
+        // the slot is a leftover from an interrupted capture.
+        // Cloning over it would resurrect stale files that are
+        // no longer in the workspace on restore; clear the
+        // slot (it is MATD's own store directory) first.
+        if destination.exists() {
+            fs::remove_dir_all(&destination)?;
+        }
+        let stats = match crate::cow::clone_tree(&self.workspace, &destination) {
+            Ok(stats) => stats,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&destination);
+                return Err(e);
+            }
+        };
         let manifest = CasManifest {
             label: format!("cow: {label}"),
             ..Default::default()
         };
-        fs::write(
-            self.snapshots_dir().join(format!("{id}.json")),
-            serde_json::to_vec_pretty(&manifest)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-        )?;
+        let manifest_path = self.snapshots_dir().join(format!("{id}.json"));
+        if let Err(e) = self.write_manifest_atomic(id, &manifest_path, &manifest) {
+            let _ = fs::remove_dir_all(&destination);
+            return Err(e);
+        }
         Ok((id, stats))
     }
 
@@ -631,13 +817,19 @@ impl CasStore {
             return self.restore_cow(id);
         }
         let manifest = self.manifest(id)?;
-        // Validate everything before deleting anything.
+        // Validate everything before deleting anything:
+        // paths, symlink destinations, and the integrity of
+        // every object. Discovering a corrupt object or a
+        // planted symlink halfway through would leave the
+        // workspace half-deleted and half-restored.
+        if manifest_paths_conflict(manifest.files.keys(), &manifest.dirs) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot manifest has conflicting file/dir paths; workspace left untouched",
+            ));
+        }
         for dir in &manifest.dirs {
-            if Path::new(dir).is_absolute()
-                || Path::new(dir)
-                    .components()
-                    .any(|c| c == std::path::Component::ParentDir)
-            {
+            if manifest_path_unsafe(dir) || restore_path_through_symlink(&self.workspace, dir) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unsafe dir in snapshot manifest: {dir}"),
@@ -645,10 +837,8 @@ impl CasStore {
             }
         }
         for (relative, hash) in &manifest.files {
-            if Path::new(relative).is_absolute()
-                || Path::new(relative)
-                    .components()
-                    .any(|c| c == std::path::Component::ParentDir)
+            if manifest_path_unsafe(relative)
+                || restore_path_through_symlink(&self.workspace, relative)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -661,12 +851,15 @@ impl CasStore {
                     format!("invalid object hash in manifest: {hash}"),
                 ));
             }
-            if !self.objects_dir().join(hash).exists() {
+            let object = self.objects_dir().join(hash);
+            if !object.exists() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("object {hash} missing; workspace left untouched"),
                 ));
             }
+            verify_object(&object, hash)
+                .map_err(|e| io::Error::new(e.kind(), format!("{e}; workspace left untouched")))?;
         }
         // Remove files not in the manifest.
         let mut existing = Vec::new();
@@ -682,37 +875,9 @@ impl CasStore {
             }
         }
         for dir in &manifest.dirs {
-            if Path::new(dir).is_absolute()
-                || Path::new(dir)
-                    .components()
-                    .any(|c| c == std::path::Component::ParentDir)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsafe dir in snapshot manifest: {dir}"),
-                ));
-            }
             fs::create_dir_all(self.workspace.join(dir))?;
         }
         for (relative, hash) in &manifest.files {
-            if Path::new(relative).is_absolute()
-                || Path::new(relative)
-                    .components()
-                    .any(|c| c == std::path::Component::ParentDir)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsafe path in snapshot manifest: {relative}"),
-                ));
-            }
-            // Hash must be a plain BLAKE3 hex digest: a crafted
-            // manifest must not turn it into a path traversal.
-            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid object hash in manifest: {hash}"),
-                ));
-            }
             let destination = self.workspace.join(relative);
             if let Some(parent) = destination.parent() {
                 fs::create_dir_all(parent)?;
@@ -762,7 +927,11 @@ impl CasStore {
             #[cfg(unix)]
             if let Some(mode) = manifest.modes.get(relative) {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&destination, fs::Permissions::from_mode(*mode));
+                // Captures record mode & 0o777; a crafted
+                // manifest must not restore setuid/setgid/
+                // sticky bits (0o4755) onto a file.
+                let _ =
+                    fs::set_permissions(&destination, fs::Permissions::from_mode(*mode & 0o777));
             }
         }
         Ok(())
@@ -780,14 +949,19 @@ fn is_sqlite_file(path: &Path) -> bool {
 /// Backup API. DuckDB files share the same single-file shape and
 /// are copied as plain files when SQLite cannot open them.
 fn sqlite_online_backup(path: &Path) -> io::Result<Option<PathBuf>> {
+    // Unique per call: a predictable shared-temp path lets
+    // another process pre-plant a symlink (or a stale backup
+    // of a different database) where SQLite will write.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let temp = std::env::temp_dir().join(format!(
-        "matd-backup-{}-{}.db",
+        "matd-backup-{}-{}-{}.db",
         std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
         &blake3::hash(path.to_string_lossy().as_bytes())
             .to_hex()
             .as_str()[..12]
     ));
-    let _ = fs::remove_file(&temp);
     let result = (|| -> io::Result<()> {
         let source =
             rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

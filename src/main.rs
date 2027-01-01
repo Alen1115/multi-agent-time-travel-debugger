@@ -18,7 +18,11 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let args: Vec<String> = std::env::args().collect();
+    // args_os + lossy: env::args() panics on a non-UTF8 path
+    // argument instead of reporting a usage error.
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     match args.get(1).map(String::as_str) {
         Some("mcp-relay") => run_mcp_relay(&args[2..]),
         Some("fake-mcp-server") => run_fake_mcp_server(),
@@ -46,16 +50,88 @@ fn main() {
         Some("patch") => run_patch(&args[2..]),
         Some("restore") => run_restore(&args[2..]),
         Some("snapshots") => run_snapshots(&args[2..]),
-        Some("demo") => run_demo(),
-        Some("update") => matd::update::run_update(),
-        Some("version" | "--version" | "-V") => println!("matd {}", matd::update::VERSION),
+        Some("demo") if args.len() == 2 => run_demo(),
+        Some("update") if args.len() == 2 => matd::update::run_update(),
+        Some("version" | "--version" | "-V") if args.len() == 2 => {
+            println!("matd {}", matd::update::VERSION)
+        }
         Some("help" | "--help" | "-h") => print_help(),
         None => run_default(),
+        Some(command @ ("demo" | "update" | "version" | "--version" | "-V")) => {
+            eprintln!("usage: matd {command} (takes no arguments)");
+            std::process::exit(2);
+        }
         Some(unknown) => {
             eprintln!("unknown command: {unknown}\n");
             print_help();
             std::process::exit(2);
         }
+    }
+}
+
+fn usage_exit(usage: &str) -> ! {
+    eprintln!("usage: {usage}");
+    std::process::exit(2);
+}
+
+/// Value of a `--flag <value>` pair at `args[i]`. A missing
+/// value, or another flag where the value belongs, is a usage
+/// error — never a silent default. This matters most for
+/// `--mode`: `--mode replay` mistyped or `--capsule --replay`
+/// must not quietly become a live record session that executes
+/// real side effects the developer believed were replayed.
+fn flag_value(args: &[String], i: usize, usage: &str) -> String {
+    match args.get(i + 1) {
+        Some(value) if !(value.starts_with("--") && value.len() > 2) => value.clone(),
+        _ => usage_exit(usage),
+    }
+}
+
+fn flag_parse<T: std::str::FromStr>(args: &[String], i: usize, usage: &str) -> T {
+    flag_value(args, i, usage)
+        .parse()
+        .unwrap_or_else(|_| usage_exit(usage))
+}
+
+fn flag_port(args: &[String], i: usize, usage: &str) -> u16 {
+    let port: u16 = flag_parse(args, i, usage);
+    if port == 0 {
+        usage_exit(usage);
+    }
+    port
+}
+
+/// Exact mode parsing: anything but `record`/`replay` is a
+/// usage error, not a silent fallthrough to record (live).
+fn flag_mode(args: &[String], i: usize, usage: &str) -> GatewayMode {
+    match flag_value(args, i, usage).as_str() {
+        "record" => GatewayMode::Record,
+        "replay" => GatewayMode::Replay,
+        _ => usage_exit(usage),
+    }
+}
+
+/// Strip terminal control/format characters from untrusted
+/// capsule fields before printing them (escape-sequence
+/// injection via a shared/crafted capsule).
+fn sanitize_terminal(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        })
+        .collect()
+}
+
+/// Read one line with a hard cap; `None` on EOF/error/over-cap.
+/// An unbounded `read_line` on a socket lets one client grow
+/// server memory without limit.
+fn read_line_capped<R: BufRead>(reader: &mut R, cap: u64) -> Option<String> {
+    let mut line = String::new();
+    match reader.by_ref().take(cap + 1).read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) if line.len() as u64 > cap => None,
+        Ok(_) => Some(line),
     }
 }
 
@@ -84,8 +160,10 @@ fn run_diff(args: &[String]) {
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--fork-at" {
-            fork_at = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            fork_at = flag_parse(args, i, "matd diff <a.matd> <b.matd> [--fork-at <n>]");
             i += 2;
+        } else if args[i].starts_with("--") {
+            usage_exit("matd diff <a.matd> <b.matd> [--fork-at <n>]");
         } else {
             paths.push(PathBuf::from(&args[i]));
             i += 1;
@@ -115,14 +193,25 @@ fn run_diff(args: &[String]) {
             .b
             .as_ref()
             .or(node.a.as_ref())
-            .map(|event| format!("{}:{}", event.agent, event.kind))
+            .map(|event| {
+                format!(
+                    "{}:{}",
+                    sanitize_terminal(&event.agent),
+                    sanitize_terminal(&event.kind)
+                )
+            })
             .unwrap_or_default();
         out.push_str(&format!(
             "{marker} #{:<3} {:<32} {}",
-            node.index, label, node.reason
+            node.index,
+            label,
+            sanitize_terminal(&node.reason)
         ));
         if !node.changed_keys.is_empty() {
-            out.push_str(&format!(" [{}]", node.changed_keys.join(", ")));
+            out.push_str(&format!(
+                " [{}]",
+                sanitize_terminal(&node.changed_keys.join(", "))
+            ));
         }
         out.push('\n');
     }
@@ -163,11 +252,11 @@ fn run_pin(args: &[String]) {
         );
         std::process::exit(2);
     };
-    let note = args.get(2).cloned().unwrap_or_default();
+    let note = args[2..].join(" ");
     let workspace = PathBuf::from(".");
     let mut pins = matd::pins::PinSet::load(&workspace).unwrap_or_default();
     let pin = matd::pins::Pin::from_event(event, &note);
-    println!("pinned: {}", pin.describe());
+    println!("pinned: {}", sanitize_terminal(&pin.describe()));
     pins.add(pin);
     if let Err(e) = pins.save(&workspace) {
         eprintln!("failed to save pins: {e}");
@@ -175,20 +264,26 @@ fn run_pin(args: &[String]) {
     }
 }
 
-fn run_pins(_args: &[String]) {
+fn run_pins(args: &[String]) {
+    if !args.is_empty() {
+        usage_exit("matd pins");
+    }
     let pins = matd::pins::PinSet::load(&PathBuf::from(".")).unwrap_or_default();
     if pins.pins.is_empty() {
         println!("no pins yet: matd pin <capsule> <step>");
         return;
     }
     for pin in &pins.pins {
-        println!("PIN {}", pin.describe());
+        println!("PIN {}", sanitize_terminal(&pin.describe()));
     }
 }
 
 /// `matd assert <capsule>` — after a safe re-run, verify every
 /// pinned downstream behavior still happens.
 fn run_assert(args: &[String]) {
+    if args.len() > 1 {
+        usage_exit("matd assert <capsule>");
+    }
     let Some(capsule) = args.first() else {
         eprintln!("usage: matd assert <capsule>");
         std::process::exit(2);
@@ -213,7 +308,7 @@ fn run_assert(args: &[String]) {
     for pin in &broken {
         eprintln!(
             "REGRESSION DETECTED: pinned behavior missing: {}",
-            pin.describe()
+            sanitize_terminal(&pin.describe())
         );
     }
     eprintln!(
@@ -234,20 +329,32 @@ fn run_chaos(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--at" => {
-                at = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                at = flag_parse(
+                    args,
+                    i,
+                    "matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]",
+                );
                 i += 2;
             }
             "--branches" => {
-                branches = args
-                    .get(i + 1)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(20)
-                    .min(1000);
+                branches = flag_parse::<usize>(
+                    args,
+                    i,
+                    "matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]",
+                )
+                .min(1000);
                 i += 2;
             }
             "--seed" => {
-                seed = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(42);
+                seed = flag_parse(
+                    args,
+                    i,
+                    "matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]",
+                );
                 i += 2;
+            }
+            _ if args[i].starts_with("--") || capsule.is_some() => {
+                usage_exit("matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]")
             }
             _ => {
                 capsule = Some(PathBuf::from(&args[i]));
@@ -301,7 +408,7 @@ fn run_chaos(args: &[String]) {
     let report = matd::chaos::ChaosReport::from_outcomes(&outcomes);
     out.push_str(&format!("\nhealth report: {}\n", report.summary()));
     for finding in &report.findings {
-        out.push_str(&format!("  ! {finding}\n"));
+        out.push_str(&format!("  ! {}\n", sanitize_terminal(finding)));
     }
     out.push_str(
         "note: scripts are deterministic; run your live agents through each branch for measured outcomes.\n",
@@ -321,7 +428,7 @@ fn collect_matd_files(
             continue; // never bundle through a symlink
         } else if entry.file_type()?.is_dir() {
             collect_matd_files(root, &path, out)?;
-        } else {
+        } else if entry.file_type()?.is_file() {
             let relative = path
                 .strip_prefix(root)
                 .expect("under workspace")
@@ -347,7 +454,7 @@ fn collect_matd_files(
 fn run_bundle(args: &[String]) {
     let mut capsule: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
-    let mut workspace = PathBuf::from(".");
+    let mut workspace: Option<PathBuf> = None;
     let mut allow_binary_secrets = false;
     let mut i = 0;
     while i < args.len() {
@@ -357,19 +464,29 @@ fn run_bundle(args: &[String]) {
                 i += 1;
             }
             "--out" => {
-                out_path = args.get(i + 1).map(PathBuf::from);
+                out_path = Some(PathBuf::from(flag_value(
+                    args,
+                    i,
+                    "matd bundle <capsule> --out <bug.matd> [workspace] [--allow-binary-secrets]",
+                )));
                 i += 2;
             }
+            _ if args[i].starts_with("--") => usage_exit(
+                "matd bundle <capsule> --out <bug.matd> [workspace] [--allow-binary-secrets]",
+            ),
             _ => {
                 if capsule.is_none() {
                     capsule = Some(PathBuf::from(&args[i]));
+                } else if workspace.is_none() {
+                    workspace = Some(PathBuf::from(&args[i]));
                 } else {
-                    workspace = PathBuf::from(&args[i]);
+                    usage_exit("matd bundle <capsule> --out <bug.matd> [workspace] [--allow-binary-secrets]");
                 }
                 i += 1;
             }
         }
     }
+    let workspace = workspace.unwrap_or_else(|| PathBuf::from("."));
     let (Some(capsule), Some(out_path)) = (capsule, out_path) else {
         eprintln!(
             "usage: matd bundle <capsule> --out <bug.matd> [workspace] [--allow-binary-secrets]"
@@ -415,6 +532,9 @@ fn run_bundle(args: &[String]) {
 
 /// `matd unbundle <bug.matd> [workspace]` — restore the scene.
 fn run_unbundle(args: &[String]) {
+    if args.len() > 2 {
+        usage_exit("matd unbundle <bug.matd> [workspace]");
+    }
     let Some(capsule) = args.first() else {
         eprintln!("usage: matd unbundle <bug.matd> [workspace]");
         std::process::exit(2);
@@ -431,11 +551,21 @@ fn run_unbundle(args: &[String]) {
         // never overwrite workspace source, .git, or scripts.
         if path.is_absolute()
             || !name.starts_with(".matd/")
+            || name.len() <= ".matd/".len()
+            // ':' is a Windows drive/ADS separator
+            // (.matd/file.txt:hidden), '\\' a separator the
+            // starts_with check above does not see.
+            || name.contains(':')
+            || name.contains('\\')
+            || name.chars().any(char::is_control)
             || path
                 .components()
                 .any(|c| c == std::path::Component::ParentDir)
         {
-            eprintln!("skipping unsafe attachment path: {name}");
+            eprintln!(
+                "skipping unsafe attachment path: {}",
+                sanitize_terminal(name)
+            );
             continue;
         }
         let destination = workspace.join(&path);
@@ -453,7 +583,10 @@ fn run_unbundle(args: &[String]) {
             }
         }
         if through_symlink {
-            eprintln!("skipping attachment through symlink: {name}");
+            eprintln!(
+                "skipping attachment through symlink: {}",
+                sanitize_terminal(name)
+            );
             continue;
         }
         if let Some(parent) = destination.parent() {
@@ -461,7 +594,7 @@ fn run_unbundle(args: &[String]) {
         }
         match std::fs::write(&destination, bytes) {
             Ok(()) => restored += 1,
-            Err(e) => eprintln!("failed to restore {name}: {e}"),
+            Err(e) => eprintln!("failed to restore {}: {e}", sanitize_terminal(name)),
         }
     }
     println!(
@@ -480,12 +613,23 @@ fn run_export_test(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--format" => {
-                format = args.get(i + 1).cloned().unwrap_or(format);
+                format = flag_value(
+                    args,
+                    i,
+                    "matd export-test <capsule> --format pytest|vitest [--out <file>]",
+                );
                 i += 2;
             }
             "--out" => {
-                out_path = args.get(i + 1).map(PathBuf::from);
+                out_path = Some(PathBuf::from(flag_value(
+                    args,
+                    i,
+                    "matd export-test <capsule> --format pytest|vitest [--out <file>]",
+                )));
                 i += 2;
+            }
+            _ if args[i].starts_with("--") || capsule.is_some() => {
+                usage_exit("matd export-test <capsule> --format pytest|vitest [--out <file>]")
             }
             _ => {
                 capsule = Some(args[i].clone());
@@ -524,6 +668,9 @@ fn run_export_test(args: &[String]) {
 
 /// `matd profile <capsule>` — cost & latency flamegraph.
 fn run_profile(args: &[String]) {
+    if args.len() > 1 {
+        usage_exit("matd profile <capsule>");
+    }
     let Some(capsule) = args.first() else {
         eprintln!("usage: matd profile <capsule>");
         std::process::exit(2);
@@ -543,8 +690,8 @@ fn run_profile(args: &[String]) {
         out.push_str(&format!(
             "#{:<3} {:<16} {:<18} {:>7} tok  ${:<8.4} {:>6}ms  redundant {:>3.0}%  {}\n",
             node.index,
-            node.agent,
-            node.kind,
+            sanitize_terminal(&node.agent),
+            sanitize_terminal(&node.kind),
             node.tokens,
             node.cost_usd,
             node.duration_ms,
@@ -561,7 +708,7 @@ fn run_profile(args: &[String]) {
         profile.critical_path_ms
     ));
     for finding in &profile.findings {
-        out.push_str(&format!("  ! {finding}\n"));
+        out.push_str(&format!("  ! {}\n", sanitize_terminal(finding)));
     }
     if profile.total_tokens == 0 && profile.total_duration_ms == 0 {
         out.push_str(
@@ -582,16 +729,24 @@ fn run_dream(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--at" => {
-                at = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                at = flag_parse(
+                    args,
+                    i,
+                    "matd dream <capsule> [--at <step>] [--variants 50]",
+                );
                 i += 2;
             }
             "--variants" => {
-                variants = args
-                    .get(i + 1)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(50)
-                    .min(500);
+                variants = flag_parse::<usize>(
+                    args,
+                    i,
+                    "matd dream <capsule> [--at <step>] [--variants 50]",
+                )
+                .min(500);
                 i += 2;
+            }
+            _ if args[i].starts_with("--") || capsule.is_some() => {
+                usage_exit("matd dream <capsule> [--at <step>] [--variants 50]")
             }
             _ => {
                 capsule = Some(PathBuf::from(&args[i]));
@@ -634,18 +789,26 @@ fn run_dream(args: &[String]) {
 
 /// `matd shield <action.json>` — speculative execution shield.
 fn run_shield(args: &[String]) {
+    if args.len() > 1 {
+        usage_exit("matd shield <action.json>");
+    }
     let Some(path) = args.first() else {
         eprintln!("usage: matd shield <action.json>");
         std::process::exit(2);
     };
-    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+    // Capped read, not metadata-then-read: the file can grow
+    // between the check and the read.
+    let mut text = String::new();
+    let read =
+        std::fs::File::open(path).and_then(|file| file.take(1_000_001).read_to_string(&mut text));
+    if let Err(e) = read {
+        eprintln!("cannot read {path}: {e}");
+        std::process::exit(1);
+    }
+    if text.len() > 1_000_000 {
         eprintln!("action file too large (1MB cap)");
         std::process::exit(2);
     }
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-        eprintln!("cannot read {path}: {e}");
-        std::process::exit(1);
-    });
     let action: Value = serde_json::from_str(&text).unwrap_or_else(|e| {
         eprintln!("action file is not valid JSON: {e}");
         std::process::exit(2);
@@ -653,10 +816,10 @@ fn run_shield(args: &[String]) {
     let verdict = matd::shield::preview(&action, &[], &matd::shield::RedLine::defaults(), 3);
     match verdict.decision {
         matd::shield::ShieldDecision::Allow => {
-            println!("ALLOW: {}", verdict.reason);
+            println!("ALLOW: {}", sanitize_terminal(&verdict.reason));
         }
         matd::shield::ShieldDecision::Freeze => {
-            eprintln!("FREEZE: {}", verdict.reason);
+            eprintln!("FREEZE: {}", sanitize_terminal(&verdict.reason));
             eprintln!("main timeline frozen before execution; human review required");
             std::process::exit(1);
         }
@@ -673,13 +836,16 @@ fn run_export_dpo(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--fork-at" => {
-                fork_at = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                fork_at = flag_parse(args, i, "matd export-dpo <failed.matd> <fixed.matd> [--fork-at <n>] [--out <file.jsonl>]");
                 i += 2;
             }
             "--out" => {
-                out_path = args.get(i + 1).map(PathBuf::from);
+                out_path = Some(PathBuf::from(flag_value(args, i, "matd export-dpo <failed.matd> <fixed.matd> [--fork-at <n>] [--out <file.jsonl>]")));
                 i += 2;
             }
+            _ if args[i].starts_with("--") => usage_exit(
+                "matd export-dpo <failed.matd> <fixed.matd> [--fork-at <n>] [--out <file.jsonl>]",
+            ),
             _ => {
                 paths.push(PathBuf::from(&args[i]));
                 i += 1;
@@ -728,10 +894,11 @@ fn run_wrap(args: &[String]) {
     let mut shield = false;
     let mut command: Vec<String> = Vec::new();
     let mut i = 0;
+    const USAGE: &str = "matd run [--capsule <file>] [--replay] [--shield] -- <command...>";
     while i < args.len() {
         match args[i].as_str() {
             "--capsule" => {
-                capsule = args.get(i + 1).map(PathBuf::from).unwrap_or(capsule);
+                capsule = PathBuf::from(flag_value(args, i, USAGE));
                 i += 2;
             }
             "--replay" => {
@@ -746,6 +913,7 @@ fn run_wrap(args: &[String]) {
                 command = args[i + 1..].to_vec();
                 break;
             }
+            _ if args[i].starts_with("--") => usage_exit(USAGE),
             _ => {
                 command = args[i..].to_vec();
                 break;
@@ -769,7 +937,17 @@ fn run_wrap(args: &[String]) {
     // identically the next day.
     let frozen = match mode {
         GatewayMode::Record => {
-            let frozen = matd::vclock::FrozenEnvironment::capture_now(42);
+            // Fresh seed per recording (restored exactly on
+            // replay): a constant seed makes every session's
+            // RNG/UUID stream identical and predictable.
+            let seed = {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                nanos ^ ((std::process::id() as u64) << 32) ^ 0x9e37_79b9_7f4a_7c15
+            };
+            let frozen = matd::vclock::FrozenEnvironment::capture_now(seed);
             session
                 .attachments
                 .insert("frozen-environment.json".to_string(), frozen.to_json());
@@ -779,14 +957,14 @@ fn run_wrap(args: &[String]) {
             .attachments
             .get("frozen-environment.json")
             .and_then(|bytes| matd::vclock::FrozenEnvironment::from_json(bytes))
-            .unwrap_or_else(|| matd::vclock::FrozenEnvironment::capture_now(42)),
+            .unwrap_or_else(|| matd::vclock::FrozenEnvironment::capture_now(0)),
     };
     eprintln!(
         "MATD frozen environment: epoch {} seed {}",
         frozen.epoch_seconds, frozen.seed
     );
     if mode == GatewayMode::Replay {
-        for warning in matd::taint::warnings_after(&session, 0) {
+        for warning in matd::taint::warnings_for_replay(&session) {
             eprintln!("MATD taint: {}", warning.message);
         }
     }
@@ -843,12 +1021,23 @@ fn run_wrap(args: &[String]) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _ = runtime.block_on(matd::proxy::run_proxy(config, proxy_session));
     });
-    // Wait for the proxy to accept connections.
+    // Wait for the proxy to accept connections. If it never
+    // does, fail closed instead of launching the child: a
+    // program whose SDK ignores proxy env would otherwise run
+    // live while the developer believes it is replaying.
+    let mut proxy_up = false;
     for _ in 0..100 {
         if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            proxy_up = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !proxy_up {
+        eprintln!(
+            "MATD proxy did not start on 127.0.0.1:{port}; not launching the command (fail closed)"
+        );
+        std::process::exit(1);
     }
     eprintln!(
         "MATD wrapping {:?} ({:?} mode, proxy 127.0.0.1:{port}, capsule {})",
@@ -870,7 +1059,14 @@ fn run_wrap(args: &[String]) {
         .env("OPENAI_BASE_URL", format!("{proxy_url}/v1"))
         .env("ANTHROPIC_BASE_URL", &proxy_url)
         .env("SSL_CERT_FILE", &ca_cert)
+        // Python requests/urllib3 honor these, not SSL_CERT_FILE.
+        .env("REQUESTS_CA_BUNDLE", &ca_cert)
+        .env("CURL_CA_BUNDLE", &ca_cert)
         .env("NODE_EXTRA_CA_CERTS", &ca_cert)
+        // An inherited ALL_PROXY would bypass interception in
+        // clients that prefer it over HTTP(S)_PROXY.
+        .env("ALL_PROXY", &proxy_url)
+        .env("all_proxy", &proxy_url)
         .env("MATD_CAPSULE", &capsule)
         // A developer's NO_PROXY must not silently bypass
         // interception for the wrapped program.
@@ -907,6 +1103,13 @@ fn run_wrap(args: &[String]) {
                     Err(e) => eprintln!("failed to save capsule: {e}"),
                 }
             }
+            #[cfg(unix)]
+            if status.code().is_none() {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(signal) = status.signal() {
+                    std::process::exit(128 + signal);
+                }
+            }
             std::process::exit(status.code().unwrap_or(1));
         }
         Err(e) => {
@@ -921,16 +1124,23 @@ fn run_wrap(args: &[String]) {
 /// at this port and any GenAI-instrumented framework streams
 /// spans into a MATD capsule. No framework adapters.
 fn run_otel(args: &[String]) {
-    let port: u16 = args
-        .windows(2)
-        .find(|pair| pair[0] == "--port")
-        .and_then(|pair| pair[1].parse().ok())
-        .unwrap_or(4318);
-    let capsule = args
-        .windows(2)
-        .find(|pair| pair[0] == "--capsule")
-        .map(|pair| PathBuf::from(&pair[1]))
-        .unwrap_or_else(|| PathBuf::from("otel.matd"));
+    const USAGE: &str = "matd otel [--port 4318] [--capsule <file>]";
+    let mut port: u16 = 4318;
+    let mut capsule = PathBuf::from("otel.matd");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" => {
+                port = flag_port(args, i, USAGE);
+                i += 2;
+            }
+            "--capsule" => {
+                capsule = PathBuf::from(flag_value(args, i, USAGE));
+                i += 2;
+            }
+            _ => usage_exit(USAGE),
+        }
+    }
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
         eprintln!("cannot bind 127.0.0.1:{port}: {e}");
         std::process::exit(1);
@@ -940,74 +1150,190 @@ fn run_otel(args: &[String]) {
     );
     let session = std::sync::Arc::new(std::sync::Mutex::new(Session::default()));
     for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
+        let Ok(stream) = stream else { continue };
         let session = session.clone();
         let capsule = capsule.clone();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-            let mut buffer = Vec::new();
-            let mut chunk = [0u8; 8192];
-            loop {
-                match stream.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        buffer.extend_from_slice(&chunk[..read]);
-                        if buffer.len() > 16 * 1024 * 1024 {
-                            break;
-                        }
-                        if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
-                            let text = String::from_utf8_lossy(&buffer).to_string();
-                            if let Some((_, body)) = text.split_once("\r\n\r\n") {
-                                if serde_json::from_str::<serde_json::Value>(body).is_ok() {
-                                    break;
-                                }
-                            }
-                        }
+        std::thread::spawn(move || handle_otel_connection(stream, session, capsule));
+    }
+}
+
+/// One header value by exact name (case-insensitive), parsed
+/// per line. Substring search over the header block both
+/// missed `content-type:application/json` (no space, legal)
+/// and matched the text inside unrelated headers.
+fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim().eq_ignore_ascii_case(name) {
+            Some(value.trim())
+        } else {
+            None
+        }
+    })
+}
+
+fn handle_otel_connection(
+    mut stream: std::net::TcpStream,
+    session: std::sync::Arc<std::sync::Mutex<Session>>,
+    capsule: PathBuf,
+) {
+    const MAX_BODY: usize = 16 * 1024 * 1024;
+    let respond = |stream: &mut std::net::TcpStream, status: &str| {
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 {status}\r\ncontent-length: 2\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        );
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned);
+    let Some(request_line) = read_line_capped(&mut reader, 8192) else {
+        return;
+    };
+    let mut headers = request_line;
+    loop {
+        let Some(line) = read_line_capped(&mut reader, 8192) else {
+            return;
+        };
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        headers.push_str(&line);
+        if headers.len() > 64 * 1024 {
+            respond(&mut stream, "431 Request Header Fields Too Large");
+            return;
+        }
+    }
+    // Block DNS-rebinding (non-loopback Host) and cross-site
+    // form POSTs (which cannot set application/json).
+    let content_type = header_value(&headers, "content-type").unwrap_or("");
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !host_is_loopback(&headers) || media_type != "application/json" {
+        respond(&mut stream, "403 Forbidden");
+        return;
+    }
+    if header_value(&headers, "expect")
+        .map(|v| v.eq_ignore_ascii_case("100-continue"))
+        .unwrap_or(false)
+    {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+    }
+    let chunked = header_value(&headers, "transfer-encoding")
+        .map(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+        })
+        .unwrap_or(false);
+    let body: Vec<u8> = if chunked {
+        // Frame by chunk sizes directly; guessing completeness
+        // by re-parsing the whole buffer is O(n^2) and breaks
+        // on bodies that are valid JSON prefixes.
+        let mut decoded = Vec::new();
+        loop {
+            let Some(size_line) = read_line_capped(&mut reader, 8192) else {
+                respond(&mut stream, "400 Bad Request");
+                return;
+            };
+            let size_text = size_line.trim().split(';').next().unwrap_or("").trim();
+            let Ok(size) = usize::from_str_radix(size_text, 16) else {
+                respond(&mut stream, "400 Bad Request");
+                return;
+            };
+            if size == 0 {
+                // Trailer headers end with a blank line.
+                loop {
+                    match read_line_capped(&mut reader, 8192) {
+                        Some(line) if line != "\r\n" && line != "\n" => continue,
+                        _ => break,
                     }
-                    Err(_) => break,
                 }
+                break decoded;
             }
-            let text = String::from_utf8_lossy(&buffer).to_string();
-            if let Some((headers, body)) = text.split_once("\r\n\r\n") {
-                // Block DNS-rebinding reads and cross-site form
-                // POSTs (which cannot set application/json).
-                let lower_headers = headers.to_lowercase();
-                if !host_is_loopback(headers)
-                    || !lower_headers.contains("content-type: application/json")
-                {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                    );
+            if decoded.len() + size > MAX_BODY {
+                respond(&mut stream, "413 Payload Too Large");
+                return;
+            }
+            let start = decoded.len();
+            decoded.resize(start + size, 0);
+            if reader.read_exact(&mut decoded[start..]).is_err() {
+                respond(&mut stream, "400 Bad Request");
+                return;
+            }
+            // Chunk-terminating CRLF (tolerate bare LF).
+            let mut terminator = [0u8; 1];
+            if reader.read_exact(&mut terminator).is_err() {
+                respond(&mut stream, "400 Bad Request");
+                return;
+            }
+            if terminator[0] == b'\r' {
+                if reader.read_exact(&mut terminator).is_err() || terminator[0] != b'\n' {
+                    respond(&mut stream, "400 Bad Request");
                     return;
                 }
-                let decoded;
-                let body = if headers
-                    .to_lowercase()
-                    .contains("transfer-encoding: chunked")
-                {
-                    decoded = matd::otel::decode_chunked(body).unwrap_or_default();
-                    &decoded
-                } else {
-                    body
-                };
-                if let Ok(payload) = serde_json::from_str::<serde_json::Value>(body) {
-                    let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                    let added = matd::otel::ingest_otlp(&mut guard, &payload);
-                    eprintln!("otel: +{added} spans");
-                    let _ = save_capsule(&guard, &capsule, true);
-                }
+            } else if terminator[0] != b'\n' {
+                respond(&mut stream, "400 Bad Request");
+                return;
             }
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: application/json\r\n\r\n{}",
-            );
-        });
+        }
+    } else {
+        let Some(length) =
+            header_value(&headers, "content-length").and_then(|v| v.parse::<usize>().ok())
+        else {
+            respond(&mut stream, "411 Length Required");
+            return;
+        };
+        if length > MAX_BODY {
+            respond(&mut stream, "413 Payload Too Large");
+            return;
+        }
+        let mut body = vec![0u8; length];
+        if reader.read_exact(&mut body).is_err() {
+            respond(&mut stream, "400 Bad Request");
+            return;
+        }
+        body
+    };
+    if body.len() > MAX_BODY {
+        respond(&mut stream, "413 Payload Too Large");
+        return;
     }
+    // Honest status: invalid JSON is a 400, not a 200 that
+    // makes the exporter believe spans were delivered.
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(_) => {
+            respond(&mut stream, "400 Bad Request");
+            return;
+        }
+    };
+    {
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        let added = matd::otel::ingest_otlp(&mut guard, &payload);
+        eprintln!("otel: +{added} spans");
+        if let Err(e) = save_capsule(&guard, &capsule, true) {
+            eprintln!("otel: failed to save capsule: {e}");
+            respond(&mut stream, "500 Internal Server Error");
+            return;
+        }
+    }
+    respond(&mut stream, "200 OK");
 }
 
 /// `matd patch <old> <new> [workspace]`
 /// Locate the prompt in your code and print an applyable diff.
 fn run_patch(args: &[String]) {
+    if args.len() > 3 {
+        usage_exit("matd patch \"<old prompt>\" \"<new prompt>\" [workspace]");
+    }
     let (Some(old), Some(new)) = (args.first(), args.get(1)) else {
         eprintln!("usage: matd patch \"<old prompt>\" \"<new prompt>\" [workspace]");
         std::process::exit(2);
@@ -1015,7 +1341,11 @@ fn run_patch(args: &[String]) {
     let workspace = workspace_arg(args, 2);
     match matd::patch::find_origin(&workspace, old) {
         Some(origin) => {
-            println!("prompt origin: {} line {}", origin.file, origin.line);
+            println!(
+                "prompt origin: {} line {}",
+                sanitize_terminal(&origin.file),
+                origin.line
+            );
             print!("{}", matd::patch::make_patch(&origin, old, new));
         }
         None => {
@@ -1035,8 +1365,17 @@ fn workspace_arg(args: &[String], index: usize) -> PathBuf {
 }
 
 fn run_snapshot(args: &[String]) {
+    if args
+        .iter()
+        .any(|arg| arg.starts_with("--") && arg != "--cow")
+    {
+        usage_exit("matd snapshot [workspace] [--cow]");
+    }
     let force_cow = args.iter().any(|arg| arg == "--cow");
     let positional: Vec<String> = args.iter().filter(|arg| *arg != "--cow").cloned().collect();
+    if positional.len() > 1 {
+        usage_exit("matd snapshot [workspace] [--cow]");
+    }
     let workspace = workspace_arg(&positional, 0);
     let store = CasStore::open(&workspace).unwrap_or_else(|e| {
         eprintln!("cannot open .matd store: {e}");
@@ -1083,6 +1422,9 @@ fn run_snapshot(args: &[String]) {
 }
 
 fn run_snapshots(args: &[String]) {
+    if args.len() > 1 {
+        usage_exit("matd snapshots [workspace]");
+    }
     let workspace = workspace_arg(args, 0);
     let store = CasStore::open(&workspace).unwrap_or_else(|e| {
         eprintln!("cannot open .matd store: {e}");
@@ -1096,7 +1438,7 @@ fn run_snapshots(args: &[String]) {
                     .manifest(id)
                     .map(|manifest| manifest.label)
                     .unwrap_or_default();
-                println!("{id}  {label}");
+                println!("{id}  {}", sanitize_terminal(&label));
             }
         }
         Err(e) => {
@@ -1107,6 +1449,9 @@ fn run_snapshots(args: &[String]) {
 }
 
 fn run_restore(args: &[String]) {
+    if args.len() > 2 {
+        usage_exit("matd restore <snapshot-id> [workspace]");
+    }
     let Some(id) = args.first().and_then(|value| value.parse::<u64>().ok()) else {
         eprintln!("usage: matd restore <snapshot-id> [workspace]");
         std::process::exit(2);
@@ -1178,30 +1523,31 @@ fn run_mcp_relay(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--mode" => {
-                mode = match args.get(i + 1).map(String::as_str) {
-                    Some("replay") => GatewayMode::Replay,
-                    _ => GatewayMode::Record,
-                };
+                mode = flag_mode(args, i, "matd mcp-relay --mode record|replay --capsule <path> [--agent <name>] [--workspace <dir>] -- <server command...>");
                 i += 2;
             }
             "--capsule" => {
-                capsule = args.get(i + 1).map(PathBuf::from);
+                capsule = Some(PathBuf::from(flag_value(args, i, "matd mcp-relay --mode record|replay --capsule <path> [--agent <name>] [--workspace <dir>] -- <server command...>")));
                 i += 2;
             }
             "--agent" => {
-                agent = args.get(i + 1).cloned().unwrap_or(agent);
+                agent = flag_value(args, i, "matd mcp-relay --mode record|replay --capsule <path> [--agent <name>] [--workspace <dir>] -- <server command...>");
                 i += 2;
             }
             "--workspace" => {
-                workspace = args.get(i + 1).map(PathBuf::from);
+                workspace = Some(PathBuf::from(flag_value(args, i, "matd mcp-relay --mode record|replay --capsule <path> [--agent <name>] [--workspace <dir>] -- <server command...>")));
                 i += 2;
             }
             "--" => {
                 server_cmd = args[i + 1..].to_vec();
                 break;
             }
-            _ => i += 1,
+            _ => usage_exit("matd mcp-relay --mode record|replay --capsule <path> [--agent <name>] [--workspace <dir>] -- <server command...>"),
         }
+    }
+    if mode == GatewayMode::Replay && capsule.is_none() {
+        // Replay without a tape is not replay.
+        usage_exit("matd mcp-relay --mode record|replay --capsule <path> [--agent <name>] [--workspace <dir>] -- <server command...>");
     }
     if server_cmd.is_empty() {
         eprintln!(
@@ -1386,30 +1732,35 @@ fn run_proxy_cli(args: &[String]) {
     let mut capsule: Option<PathBuf> = None;
     let mut port: u16 = 8080;
     let mut agent = "agent".to_string();
+    let mut shield = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--mode" => {
-                mode = match args.get(i + 1).map(String::as_str) {
-                    Some("replay") => GatewayMode::Replay,
-                    _ => GatewayMode::Record,
-                };
+                mode = flag_mode(args, i, "matd proxy --mode record|replay --capsule <file> --port <n> [--agent <name>] [--shield]");
                 i += 2;
             }
             "--capsule" => {
-                capsule = args.get(i + 1).map(PathBuf::from);
+                capsule = Some(PathBuf::from(flag_value(args, i, "matd proxy --mode record|replay --capsule <file> --port <n> [--agent <name>] [--shield]")));
                 i += 2;
             }
             "--port" => {
-                port = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(8080);
+                port = flag_port(args, i, "matd proxy --mode record|replay --capsule <file> --port <n> [--agent <name>] [--shield]");
                 i += 2;
             }
             "--agent" => {
-                agent = args.get(i + 1).cloned().unwrap_or(agent);
+                agent = flag_value(args, i, "matd proxy --mode record|replay --capsule <file> --port <n> [--agent <name>] [--shield]");
                 i += 2;
             }
-            _ => i += 1,
+            "--shield" => {
+                shield = true;
+                i += 1;
+            }
+            _ => usage_exit("matd proxy --mode record|replay --capsule <file> --port <n> [--agent <name>] [--shield]"),
         }
+    }
+    if mode == GatewayMode::Replay && capsule.is_none() {
+        usage_exit("matd proxy --mode record|replay --capsule <file> --port <n> [--agent <name>] [--shield]");
     }
     let session = match (mode, &capsule) {
         (GatewayMode::Replay, Some(path)) => load_capsule(path).unwrap_or_else(|e| {
@@ -1429,7 +1780,7 @@ fn run_proxy_cli(args: &[String]) {
         agent,
         ca_cert: base_dir.join("matd-ca.pem"),
         ca_key: base_dir.join("matd-ca-key.pem"),
-        shield: args.iter().any(|arg| arg == "--shield"),
+        shield,
     };
     eprintln!(
         "MATD proxy listening on 127.0.0.1:{port} ({:?} mode). CA certificate: {}",
@@ -1459,11 +1810,17 @@ fn run_proxy_cli(args: &[String]) {
 
 /// Tiny HTTP server for demos/tests. Counts hits in MATD_FAKE_COUNTER.
 fn run_fake_http_server(args: &[String]) {
-    let port: u16 = args
-        .windows(2)
-        .find(|pair| pair[0] == "--port")
-        .and_then(|pair| pair[1].parse().ok())
-        .unwrap_or(18080);
+    let mut port: u16 = 18080;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" => {
+                port = flag_port(args, i, "matd fake-http-server [--port <n>]");
+                i += 2;
+            }
+            _ => usage_exit("matd fake-http-server [--port <n>]"),
+        }
+    }
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
         eprintln!("cannot bind 127.0.0.1:{port}: {e}");
         std::process::exit(1);
@@ -1474,18 +1831,17 @@ fn run_fake_http_server(args: &[String]) {
             Ok(stream) => stream,
             Err(_) => continue,
         };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
         let Ok(cloned) = stream.try_clone() else {
             continue;
         };
         let mut reader = BufReader::new(cloned);
         let mut content_length = 0usize;
-        let mut request_line = String::new();
-        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        if read_line_capped(&mut reader, 8192).is_none() {
             continue; // bare TCP probe, not a request
         }
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+        while let Some(line) = read_line_capped(&mut reader, 8192) {
+            if line == "\r\n" || line == "\n" {
                 break;
             }
             if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
@@ -1493,16 +1849,19 @@ fn run_fake_http_server(args: &[String]) {
             }
         }
         if content_length > 0 {
-            let mut body = vec![0u8; content_length];
+            // Cap: an unbounded Content-Length must not become
+            // an unbounded allocation.
+            let mut body = vec![0u8; content_length.min(16 * 1024 * 1024)];
             let _ = reader.read_exact(&mut body);
         }
         let hits = if let Ok(counter) = std::env::var("MATD_FAKE_COUNTER") {
-            let mut file = std::fs::OpenOptions::new()
+            if let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&counter)
-                .unwrap();
-            writeln!(file, "hit").unwrap();
+            {
+                let _ = writeln!(file, "hit");
+            }
             std::fs::read_to_string(&counter)
                 .map(|text| text.lines().count())
                 .unwrap_or(0)
@@ -1521,6 +1880,9 @@ fn run_fake_http_server(args: &[String]) {
 
 /// `matd inspect <capsule.matd>` — print events, recordings, coverage.
 fn run_inspect(args: &[String]) {
+    if args.len() > 1 {
+        usage_exit("matd inspect <capsule.matd>");
+    }
     let Some(path) = args.first() else {
         eprintln!("usage: matd inspect <capsule.matd>");
         std::process::exit(2);
@@ -1536,7 +1898,11 @@ fn run_inspect(args: &[String]) {
     for event in session.dag.events() {
         out.push_str(&format!(
             "  #{} {} {} parents={:?} payload={}\n",
-            event.id, event.agent, event.kind, event.parents, event.payload
+            event.id,
+            sanitize_terminal(&event.agent),
+            sanitize_terminal(&event.kind),
+            event.parents,
+            sanitize_terminal(&event.payload.to_string())
         ));
     }
     out.push_str(&format!(
@@ -1546,8 +1912,10 @@ fn run_inspect(args: &[String]) {
     for (hash, response) in session.gateway.recordings() {
         let short = hash.get(..16).unwrap_or(hash);
         out.push_str(&format!(
-            "  {short} -> {} {}\n",
-            response.status, response.body
+            "  {} -> {} {}\n",
+            sanitize_terminal(short),
+            response.status,
+            sanitize_terminal(&response.body.to_string())
         ));
     }
     out.push_str(&format!(
@@ -1555,7 +1923,7 @@ fn run_inspect(args: &[String]) {
         session.coverage.confidence() * 100.0
     ));
     for (channel, status) in session.coverage.entries() {
-        out.push_str(&format!("  {channel}: {status:?}\n"));
+        out.push_str(&format!("  {}: {status:?}\n", sanitize_terminal(channel)));
     }
     let _ = std::io::stdout().write_all(out.as_bytes());
 }
@@ -1563,6 +1931,9 @@ fn run_inspect(args: &[String]) {
 /// `matd demo-capsule <path>` — write a sample multi-agent capsule
 /// so the timeline UI has something real to open.
 fn run_demo_capsule(args: &[String]) {
+    if args.len() > 1 {
+        usage_exit("matd demo-capsule <file>");
+    }
     let path = args
         .first()
         .map(PathBuf::from)
@@ -1669,18 +2040,79 @@ fn embedded_asset(relative: &str) -> Option<&'static [u8]> {
 /// still reach them via DNS rebinding if we trust any Host.
 /// Only loopback Host headers are served.
 fn host_is_loopback(headers: &str) -> bool {
-    headers.lines().any(|line| {
-        let lower = line.to_lowercase();
-        if let Some(value) = lower.strip_prefix("host:") {
-            let host = value.trim().split(':').next().unwrap_or("");
-            matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+    // Exactly one Host header, exactly a loopback name with an
+    // optional numeric port. The previous any-line/split(':')
+    // check accepted a second forged Host line, accepted
+    // "127.0.0.1:bad:port", and never matched "[::1]:1421"
+    // (split(':') yields "[").
+    let mut hosts = headers.lines().filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim().eq_ignore_ascii_case("host") {
+            Some(value.trim())
         } else {
-            false
+            None
         }
-    })
+    });
+    let Some(value) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() {
+        return false;
+    }
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((host, "")) => (host, None),
+            Some((host, port)) => match port.strip_prefix(':') {
+                Some(port) => (host, Some(port)),
+                None => return false,
+            },
+            None => return false,
+        }
+    } else {
+        match value.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (value, None),
+        }
+    };
+    if let Some(port) = port {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return false;
+        }
+    }
+    matches!(
+        host.to_ascii_lowercase().trim_end_matches('.'),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+/// Percent-decode a URL path. Invalid escapes/UTF-8/control
+/// characters are rejected rather than guessed at.
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = raw.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.chars().any(char::is_control) {
+        return None;
+    }
+    Some(decoded)
 }
 
 fn run_ui(args: &[String]) {
+    const USAGE: &str = "matd ui --capsule <file> [--port 1421] [--dist ui/dist]";
     let mut capsule: Option<PathBuf> = None;
     let mut port: u16 = 1421;
     let mut dist = PathBuf::from("ui/dist");
@@ -1688,18 +2120,18 @@ fn run_ui(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--capsule" => {
-                capsule = args.get(i + 1).map(PathBuf::from);
+                capsule = Some(PathBuf::from(flag_value(args, i, USAGE)));
                 i += 2;
             }
             "--port" => {
-                port = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(1421);
+                port = flag_port(args, i, USAGE);
                 i += 2;
             }
             "--dist" => {
-                dist = args.get(i + 1).map(PathBuf::from).unwrap_or(dist);
+                dist = PathBuf::from(flag_value(args, i, USAGE));
                 i += 2;
             }
-            _ => i += 1,
+            _ => usage_exit(USAGE),
         }
     }
     let session_json = match &capsule {
@@ -1732,14 +2164,15 @@ fn run_ui(args: &[String]) {
                 return;
             };
             let mut reader = BufReader::new(cloned);
-            let mut request_line = String::new();
-            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+            let Some(request_line) = read_line_capped(&mut reader, 8192) else {
                 return;
-            }
+            };
             let mut headers = String::new();
             loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                let Some(line) = read_line_capped(&mut reader, 8192) else {
+                    return;
+                };
+                if line == "\r\n" || line == "\n" {
                     break;
                 }
                 headers.push_str(&line);
@@ -1753,73 +2186,101 @@ fn run_ui(args: &[String]) {
                 );
                 return;
             }
-            let path = request_line
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("/")
-                .split('?')
-                .next()
-                .unwrap_or("/")
-                .to_string();
-            let (status, content_type, body): (&str, &str, Vec<u8>) = if path == "/api/session" {
-                (
-                    "200 OK",
-                    "application/json",
-                    session_json.as_bytes().to_vec(),
-                )
-            } else {
-                let relative = if path == "/" {
-                    "index.html"
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let raw_path = parts.next().unwrap_or("/");
+            let head_only = method == "HEAD";
+            let (status, content_type, body): (&str, &str, Vec<u8>) =
+                if method != "GET" && !head_only {
+                    (
+                        "405 Method Not Allowed",
+                        "text/plain",
+                        b"method not allowed".to_vec(),
+                    )
                 } else {
-                    &path[1..]
-                };
-                // "//etc/passwd" would make relative absolute and
-                // Path::join would discard the dist directory.
-                if relative.contains("..") || relative.starts_with('/') || relative.contains('\\') {
-                    ("400 Bad Request", "text/plain", b"bad path".to_vec())
-                } else {
-                    match std::fs::read(dist.join(relative)) {
-                        Ok(bytes) => {
-                            let content_type = if relative.ends_with(".html") {
-                                "text/html; charset=utf-8"
-                            } else if relative.ends_with(".js") {
-                                "text/javascript"
-                            } else if relative.ends_with(".css") {
-                                "text/css"
+                    let raw_path = raw_path.split('?').next().unwrap_or("/");
+                    match percent_decode_path(raw_path) {
+                        None => ("400 Bad Request", "text/plain", b"bad path".to_vec()),
+                        Some(path) if path == "/api/session" => (
+                            "200 OK",
+                            "application/json",
+                            session_json.as_bytes().to_vec(),
+                        ),
+                        Some(path) => {
+                            let relative = if path == "/" {
+                                "index.html".to_string()
                             } else {
-                                "application/octet-stream"
+                                path.trim_start_matches('/').to_string()
                             };
-                            ("200 OK", content_type, bytes)
+                            serve_ui_asset(&dist, &relative)
                         }
-                        Err(_) => match embedded_asset(relative) {
-                            // Single-binary install: the UI is embedded,
-                            // no Node and no dist folder needed.
-                            Some(bytes) => {
-                                let content_type = if relative.ends_with(".html") {
-                                    "text/html; charset=utf-8"
-                                } else if relative.ends_with(".js") {
-                                    "text/javascript"
-                                } else {
-                                    "text/css"
-                                };
-                                ("200 OK", content_type, bytes.to_vec())
-                            }
-                            None => (
-                                "404 Not Found",
-                                "text/plain",
-                                format!("not found: {relative}").into_bytes(),
-                            ),
-                        },
                     }
-                }
-            };
+                };
             let header = format!(
-            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-            body.len()
-        );
+                "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nx-content-type-options: nosniff\r\ncache-control: no-store\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
             let _ = stream.write_all(header.as_bytes());
-            let _ = stream.write_all(&body);
+            if !head_only {
+                let _ = stream.write_all(&body);
+            }
         });
+    }
+}
+
+/// Serve one static UI asset from `dist`, falling back to the
+/// embedded copy. The on-disk path must stay inside the
+/// canonical dist directory: `..`, absolute paths, Windows
+/// drive paths (`/C:/...`, where Path::join discards dist),
+/// and symlinks pointing outside are all refused.
+fn serve_ui_asset(dist: &std::path::Path, relative: &str) -> (&'static str, &'static str, Vec<u8>) {
+    let content_type = |name: &str| {
+        if name.ends_with(".html") {
+            "text/html; charset=utf-8"
+        } else if name.ends_with(".js") {
+            "text/javascript"
+        } else if name.ends_with(".css") {
+            "text/css"
+        } else {
+            "application/octet-stream"
+        }
+    };
+    let relative_path = std::path::Path::new(relative);
+    let unsafe_path = relative.is_empty()
+        || relative.contains('\\')
+        || relative_path.is_absolute()
+        || relative_path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        });
+    if unsafe_path {
+        return ("400 Bad Request", "text/plain", b"bad path".to_vec());
+    }
+    if let (Ok(dist_canonical), Ok(target_canonical)) = (
+        std::fs::canonicalize(dist),
+        std::fs::canonicalize(dist.join(relative_path)),
+    ) {
+        if target_canonical.starts_with(&dist_canonical) && target_canonical.is_file() {
+            if let Ok(bytes) = std::fs::read(&target_canonical) {
+                return ("200 OK", content_type(relative), bytes);
+            }
+        } else if target_canonical.exists() {
+            return ("400 Bad Request", "text/plain", b"bad path".to_vec());
+        }
+    }
+    match embedded_asset(relative) {
+        // Single-binary install: the UI is embedded,
+        // no Node and no dist folder needed.
+        Some(bytes) => ("200 OK", content_type(relative), bytes.to_vec()),
+        None => (
+            "404 Not Found",
+            "text/plain",
+            format!("not found: {}", sanitize_terminal(relative)).into_bytes(),
+        ),
     }
 }
 
@@ -1835,14 +2296,18 @@ fn run_import_events(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--capsule" => {
-                capsule = args.get(i + 1).map(PathBuf::from);
+                capsule = Some(PathBuf::from(flag_value(
+                    args,
+                    i,
+                    "matd import-events <events.jsonl> --capsule <path>",
+                )));
                 i += 2;
             }
-            other if !other.starts_with("--") => {
+            other if !other.starts_with("--") && events_path.is_none() => {
                 events_path = Some(PathBuf::from(other));
                 i += 1;
             }
-            _ => i += 1,
+            _ => usage_exit("matd import-events <events.jsonl> --capsule <path>"),
         }
     }
     let (Some(events_path), Some(capsule)) = (events_path, capsule) else {
@@ -1857,9 +2322,6 @@ fn run_import_events(args: &[String]) {
     } else {
         Session::default()
     };
-    session
-        .coverage
-        .set("adapter", matd::coverage::ChannelStatus::Intercepted);
     let offset = session.dag.len() as u64;
     let text = std::fs::read_to_string(&events_path).unwrap_or_else(|e| {
         eprintln!("failed to read {}: {e}", events_path.display());
@@ -1874,9 +2336,30 @@ fn run_import_events(args: &[String]) {
             eprintln!("invalid JSON in events file: {e}");
             std::process::exit(1);
         });
-        let agent = record["agent"].as_str().unwrap_or("agent");
-        let kind = record["kind"].as_str().unwrap_or("adapter:event");
-        let parents: Vec<u64> = record["parents"]
+        let agent_owned: String = sanitize_terminal(record["agent"].as_str().unwrap_or("agent"))
+            .chars()
+            .take(128)
+            .collect();
+        let agent = if agent_owned.trim().is_empty() {
+            "agent"
+        } else {
+            agent_owned.trim()
+        };
+        let kind_owned: String =
+            sanitize_terminal(record["kind"].as_str().unwrap_or("adapter:event"))
+                .chars()
+                .take(128)
+                .collect();
+        let kind = if kind_owned.trim().is_empty() {
+            "adapter:event"
+        } else {
+            kind_owned.trim()
+        };
+        if !record["parents"].is_null() && !record["parents"].is_array() {
+            eprintln!("invalid parents in events file: not an array");
+            std::process::exit(1);
+        }
+        let mut parents: Vec<u64> = record["parents"]
             .as_array()
             .map(|items| {
                 items
@@ -1898,6 +2381,8 @@ fn run_import_events(args: &[String]) {
                     .collect()
             })
             .unwrap_or_default();
+        parents.sort_unstable();
+        parents.dedup();
         let mut payload = record["payload"].clone();
         if payload.is_null() {
             payload = json!({});
@@ -1908,6 +2393,12 @@ fn run_import_events(args: &[String]) {
         }
         session.dag.record(agent, kind, &parents, payload);
         imported += 1;
+    }
+    if imported > 0 {
+        // Only claim the adapter channel when it delivered.
+        session
+            .coverage
+            .set("adapter", matd::coverage::ChannelStatus::Intercepted);
     }
     match save_capsule(&session, &capsule, true) {
         Ok(report) => println!(

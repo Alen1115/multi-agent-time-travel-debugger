@@ -24,9 +24,20 @@ fn asset_name() -> Option<&'static str> {
 /// macOS and Linux). Keeps MATD free of a TLS client dependency
 /// for this one job; `-f` fails on HTTP errors, redirects are
 /// followed to the release CDN.
+const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
+
 fn curl(url: &str) -> Result<Vec<u8>, String> {
-    let out = std::process::Command::new("curl")
+    // Absolute resolution, never the current directory: on
+    // Windows a planted curl.exe in the project folder would
+    // otherwise run (and "verify" its own payload) when the
+    // developer runs `matd update` there.
+    let curl = crate::fingerprint::resolve_program("curl", Some(std::path::Path::new(".")))
+        .ok_or_else(|| "curl not available".to_string())?;
+    let mut child = std::process::Command::new(curl)
         .args([
+            // -q first: ignore ~/.curlrc, which could add
+            // insecure/output options to the update download.
+            "-q",
             "-fsSL",
             "--max-time",
             "120",
@@ -36,20 +47,48 @@ fn curl(url: &str) -> Result<Vec<u8>, String> {
             "=https",
             "--proto-redir",
             "=https",
-            // Bound memory: a real matd binary is ~10MB.
             "--max-filesize",
             "104857600",
+            "--",
             url,
         ])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| format!("curl not available: {e}"))?;
-    if !out.status.success() {
+    // --max-filesize only applies when the server sends a
+    // Content-Length; a chunked response could stream without
+    // bound into memory. Read with a hard cap and kill past it.
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    // Drain stderr concurrently: a full stderr pipe would
+    // otherwise block curl while we block reading stdout.
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stderr_thread = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stderr_pipe.by_ref().take(64 * 1024).read_to_end(&mut text);
+        text
+    });
+    let mut body = Vec::new();
+    let read_result = stdout
+        .by_ref()
+        .take(MAX_DOWNLOAD_BYTES + 1)
+        .read_to_end(&mut body);
+    if body.len() as u64 > MAX_DOWNLOAD_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_thread.join();
+        return Err("download too large, keeping current version".to_string());
+    }
+    read_result.map_err(|e| format!("download failed: {e}"))?;
+    let status = child.wait().map_err(|e| format!("download failed: {e}"))?;
+    let stderr = stderr_thread.join().unwrap_or_default();
+    if !status.success() {
         return Err(format!(
             "download failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         ));
     }
-    Ok(out.stdout)
+    Ok(body)
 }
 
 pub fn latest_tag() -> Result<String, String> {
@@ -74,7 +113,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// content (`<hex>  <name>` or bare hex)?
 pub fn checksum_matches(bytes: &[u8], checksum_file: &str) -> bool {
     let expected = checksum_file.split_whitespace().next().unwrap_or("");
-    !expected.is_empty() && sha256_hex(bytes).eq_ignore_ascii_case(expected)
+    // Exactly one SHA-256 hex digest: anything else (truncated
+    // file, HTML error page, other hash algorithm) fails closed.
+    expected.len() == 64
+        && expected.bytes().all(|b| b.is_ascii_hexdigit())
+        && sha256_hex(bytes).eq_ignore_ascii_case(expected)
 }
 
 /// Numeric semver compare so update never downgrades
@@ -85,7 +128,20 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     if candidate.contains('-') {
         return false;
     }
-    let parse = |s: &str| -> Vec<u64> { s.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+    // Strip prerelease/build suffixes per component and
+    // saturate absurd numbers instead of wrapping to 0 (a
+    // huge component parsing as 0 could hide a newer release
+    // or, for `current`, manufacture a downgrade).
+    let parse = |s: &str| -> Vec<u64> {
+        s.split('.')
+            .map(|p| {
+                let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
+                digits
+                    .parse()
+                    .unwrap_or(if digits.is_empty() { 0 } else { u64::MAX })
+            })
+            .collect()
+    };
     let (mut a, mut b) = (parse(candidate), parse(current));
     // 1.0 and 1.0.0 are the same version.
     let len = a.len().max(b.len());
@@ -105,7 +161,7 @@ pub fn valid_tag(tag: &str) -> bool {
     parts.len() == 3
         && parts
             .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub fn run_update() {
@@ -211,10 +267,6 @@ pub fn run_update() {
     let _ = std::fs::remove_file(&old);
     println!("Updated to matd {latest}. Run `matd help` to confirm.");
 }
-
-// Keep Read imported for curl-less builds warning-free.
-#[allow(dead_code)]
-fn _unused(_: &dyn Read) {}
 
 #[cfg(test)]
 mod tests {

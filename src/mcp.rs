@@ -82,6 +82,34 @@ pub fn classify_tool(name: &str) -> EffectClass {
         "subscribe",
         "payout",
         "broadcast",
+        // A leading read verb must not launder a later action:
+        // "search_and_exfiltrate", "read_and_forward",
+        // "list_and_purge" are not read-only tools.
+        "exfiltrate",
+        "leak",
+        "forward",
+        "purge",
+        "destroy",
+        "wipe",
+        "erase",
+        "terminate",
+        "modify",
+        "reset",
+        "clear",
+        "flush",
+        "reboot",
+        "shutdown",
+        "install",
+        "uninstall",
+        "enable",
+        "disable",
+        "lock",
+        "unlock",
+        "invite",
+        "set",
+        "put",
+        "add",
+        "append",
     ];
     if segments.iter().any(|s| DANGEROUS.contains(&s.as_str())) {
         EffectClass::Dangerous
@@ -173,6 +201,10 @@ impl McpRelay {
         }
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let id = message.get("id").cloned();
+        // A message with no "id" member is a notification: it
+        // must never be answered, even when replay blocks it.
+        // (An explicit "id": null is a request and is answered.)
+        let has_id = message.get("id").is_some();
 
         if method != "tools/call" {
             const KNOWN_SAFE: &[&str] = &[
@@ -235,17 +267,48 @@ impl McpRelay {
             let forwarded_ref = &mut forwarded;
             self.session.gateway.execute(self.mode, &request, |_| {
                 let response = forward(&message_clone);
-                let result = response
-                    .as_ref()
-                    .and_then(|r| r.get("result"))
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
+                // An error response (or no response to a request)
+                // must not be taped as a successful {} result:
+                // replay would then report success for a call
+                // that actually failed. Tape it with a non-200
+                // status and the error object as the body;
+                // replay reconstructs the JSON-RPC error.
+                let taped = match &response {
+                    Some(r) if r.get("error").is_some_and(|e| !e.is_null()) => EffectResponse {
+                        status: 500,
+                        body: r.get("error").cloned().unwrap_or_else(|| json!({})),
+                        ..Default::default()
+                    },
+                    Some(r) if r.get("result").is_some() => EffectResponse {
+                        status: 200,
+                        body: r.get("result").cloned().unwrap_or_else(|| json!({})),
+                        ..Default::default()
+                    },
+                    Some(_) => EffectResponse {
+                        status: 502,
+                        body: json!({
+                            "code": -32002,
+                            "message": "MATD: MCP server returned a malformed response"
+                        }),
+                        ..Default::default()
+                    },
+                    None if has_id => EffectResponse {
+                        status: 502,
+                        body: json!({
+                            "code": -32002,
+                            "message": "MATD: MCP server returned no response"
+                        }),
+                        ..Default::default()
+                    },
+                    // Notification: no response is expected.
+                    None => EffectResponse {
+                        status: 200,
+                        body: json!({}),
+                        ..Default::default()
+                    },
+                };
                 *forwarded_ref = response;
-                EffectResponse {
-                    status: 200,
-                    body: result,
-                    ..Default::default()
-                }
+                taped
             })
         };
 
@@ -262,6 +325,23 @@ impl McpRelay {
                     "mcp:tools/call",
                     json!({"tool": tool, "arguments": arguments, "source": "replay"}),
                 );
+                if !has_id {
+                    return None;
+                }
+                if response.status != 200 {
+                    // Taped failure: replay the error, not a
+                    // fabricated success.
+                    let error = if response.body.is_object() {
+                        response.body
+                    } else {
+                        json!({"code": -32002, "message": "MATD: recorded MCP error"})
+                    };
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": error,
+                    }));
+                }
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -273,6 +353,10 @@ impl McpRelay {
                     "mcp:breakpoint",
                     json!({"tool": tool, "arguments": arguments, "hash": semantic_hash}),
                 );
+                if !has_id {
+                    // Blocked, but a notification gets no reply.
+                    return None;
+                }
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,

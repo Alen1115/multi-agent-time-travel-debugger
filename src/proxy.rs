@@ -50,15 +50,87 @@ pub fn classify_http_target(method: &str, target: &str, has_idempotency_key: boo
         "approve",
         "grant",
         "revoke",
+        // Action verbs a GET can still perform. A read-only
+        // classification means replay executes the request
+        // live, so "/admin/purge", "/run?cmd=..." or
+        // "/cache/flush" must not slip through on method alone.
+        "purge",
+        "destroy",
+        "wipe",
+        "erase",
+        "terminate",
+        "exec",
+        "run",
+        "shell",
+        "eval",
+        "kill",
+        "drop",
+        "truncate",
+        "exfiltrate",
+        "forward",
+        "modify",
+        "reset",
+        "clear",
+        "flush",
+        "reboot",
+        "shutdown",
+        "upload",
+        "write",
+        "edit",
+        "rename",
+        "insert",
+        "patch",
+        "mint",
+        "sign",
     ];
     // Match whole path/query segments, not substrings:
-    // "payload.example.com" and "/payments-status" must not trip
-    // the "pay" rule, while "/charge" and "?action=pay" must.
-    let lowered = crate::effects::normalize_percent(target).to_lowercase();
-    let segments: Vec<&str> = lowered
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|segment| !segment.is_empty())
-        .collect();
+    // "payload.example.com" must not trip the "pay" rule,
+    // while "/charge" and "?action=pay" must. Segments split
+    // on separators AND camelCase humps: "/chargeCard",
+    // "/payNow" and "/deleteUser" are the same actions as
+    // their snake_case spellings and must classify the same.
+    // Rails-style method override: GET /users/1?_method=delete
+    // is a delete wearing a GET costume.
+    let decoded = crate::effects::normalize_percent(target);
+    if let Some(index) = decoded.to_lowercase().find("_method=") {
+        let value: String = decoded[index + "_method=".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+        if matches!(value.as_str(), "post" | "put" | "patch" | "delete") {
+            return EffectClass::Dangerous;
+        }
+    }
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = decoded.chars().collect();
+    for (i, ch) in chars.iter().enumerate() {
+        if ch.is_ascii_alphanumeric() {
+            let prev = current.chars().last();
+            let next_is_lower = chars
+                .get(i + 1)
+                .is_some_and(|next| next.is_ascii_lowercase());
+            let boundary = ch.is_ascii_uppercase()
+                && prev.is_some_and(|prev| {
+                    prev.is_ascii_lowercase()
+                        || prev.is_ascii_digit()
+                        // "URLCharge" -> "URL" + "Charge"
+                        || (prev.is_ascii_uppercase() && next_is_lower)
+                });
+            if boundary && !current.is_empty() {
+                segments.push(current.to_lowercase());
+                current = String::new();
+            }
+            current.push(*ch);
+        } else if !current.is_empty() {
+            segments.push(current.to_lowercase());
+            current = String::new();
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current.to_lowercase());
+    }
     if DANGEROUS_WORDS
         .iter()
         .any(|word| segments.iter().any(|segment| segment == word))
@@ -72,7 +144,18 @@ pub fn classify_http_target(method: &str, target: &str, has_idempotency_key: boo
     }
 }
 
-async fn collect_body(body: Body) -> (bytes::Bytes, bool) {
+enum CollectOutcome {
+    Complete(bytes::Bytes),
+    /// Over the interception cap.
+    TooLarge,
+    /// The stream errored mid-body (reset, TLS failure, ...).
+    /// The bytes collected so far are a partial body and must
+    /// neither be forwarded under the original content-length
+    /// nor recorded as if they were the whole message.
+    Failed,
+}
+
+async fn collect_body(body: Body) -> CollectOutcome {
     use hudsucker::hyper::body::Body as HyperBody;
     let mut body = Box::pin(body);
     let mut collected = bytes::BytesMut::new();
@@ -83,25 +166,32 @@ async fn collect_body(body: Body) -> (bytes::Bytes, bool) {
                 if let Ok(data) = frame.into_data() {
                     collected.extend_from_slice(&data);
                     if collected.len() > 64 * 1024 * 1024 {
-                        // Truncated: caller must not forward a
-                        // partial body under the original
-                        // content-length (hang/corruption).
-                        return (collected.freeze(), true);
+                        return CollectOutcome::TooLarge;
                     }
                 }
             }
-            _ => break,
+            Some(Err(_)) => return CollectOutcome::Failed,
+            None => break,
         }
     }
-    (collected.freeze(), false)
+    CollectOutcome::Complete(collected.freeze())
 }
 
 fn body_to_value(bytes: &[u8]) -> Value {
     if bytes.is_empty() {
         return json!({});
     }
-    serde_json::from_slice(bytes)
-        .unwrap_or_else(|_| json!({"text": String::from_utf8_lossy(bytes).to_string()}))
+    if let Ok(value) = serde_json::from_slice(bytes) {
+        return value;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => json!({"text": text}),
+        // Lossy UTF-8 would map different binary bodies onto
+        // the same replacement-character string, giving them
+        // the same semantic hash and replaying each other's
+        // responses. Keep the exact bytes, base64-encoded.
+        Err(_) => json!({"__matd_body_base64": base64_encode(bytes)}),
+    }
 }
 
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -131,12 +221,30 @@ pub fn base64_encode(bytes: &[u8]) -> String {
 }
 
 pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let mut values = Vec::new();
-    for ch in text.bytes() {
-        if ch == b'=' {
-            break;
-        }
-        values.push(BASE64.iter().position(|c| *c == ch)? as u32);
+    // Strict: a crafted capsule's body_base64 must decode
+    // exactly or not at all. The lenient version silently
+    // ignored everything after the first '=', accepted
+    // impossible lengths ("A" -> one zero byte), and replayed
+    // bytes that were never recorded.
+    let bytes = text.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let padding = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if padding > 2 {
+        return None;
+    }
+    let data = &bytes[..bytes.len() - padding];
+    let mut values = Vec::with_capacity(data.len());
+    for ch in data {
+        values.push(BASE64.iter().position(|c| c == ch)? as u32);
+    }
+    // Non-canonical trailing bits are not a valid encoding.
+    if padding == 2 && values.last().is_some_and(|value| value & 0x0f != 0) {
+        return None;
+    }
+    if padding == 1 && values.last().is_some_and(|value| value & 0x03 != 0) {
+        return None;
     }
     let mut out = Vec::new();
     for chunk in values.chunks(4) {
@@ -155,13 +263,118 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn value_to_body(value: &Value) -> String {
-    if let Some(text) = value.get("text").and_then(Value::as_str) {
-        if value.as_object().is_some_and(|map| map.len() == 1) {
-            return text.to_string();
+fn value_to_body(value: &Value) -> Vec<u8> {
+    if value.as_object().is_some_and(|map| map.len() == 1) {
+        if let Some(text) = value.get("text").and_then(Value::as_str) {
+            return text.as_bytes().to_vec();
+        }
+        if let Some(encoded) = value.get("__matd_body_base64").and_then(Value::as_str) {
+            if let Some(bytes) = base64_decode(encoded) {
+                return bytes;
+            }
         }
     }
-    serde_json::to_string(value).unwrap()
+    serde_json::to_string(value).unwrap().into_bytes()
+}
+
+/// Hash the caller's credentials so a recording is bound to
+/// the account that made it, without storing raw secrets.
+/// Every common credential header counts, not just
+/// Authorization/Cookie: two different `x-api-key` values are
+/// two different accounts, and replaying one account's
+/// response to the other is a cross-account leak. Values are
+/// hashed as raw bytes so non-UTF8 credentials still differ.
+fn auth_fingerprint(headers: &hudsucker::hyper::header::HeaderMap) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    const CREDENTIAL_HEADERS: &[&str] = &[
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "api-key",
+        "apikey",
+        "x-auth-token",
+        "x-access-token",
+        "x-session-token",
+        "x-amz-security-token",
+    ];
+    // Headers that change what the request means or which
+    // response variant comes back are part of its identity
+    // too: the same bytes as JSON vs form data, a different
+    // idempotency key (a second, distinct charge), a method
+    // override, or a different Accept variant must not replay
+    // the first recording.
+    const IDENTITY_HEADERS: &[&str] = &[
+        "content-type",
+        "accept",
+        "idempotency-key",
+        "x-http-method-override",
+        "x-method-override",
+    ];
+    let mut material: Vec<u8> = Vec::new();
+    for name in CREDENTIAL_HEADERS.iter().chain(IDENTITY_HEADERS) {
+        for value in headers.get_all(*name).iter() {
+            material.extend_from_slice(name.as_bytes());
+            material.push(b'=');
+            material.extend_from_slice(value.as_bytes());
+            material.push(b';');
+        }
+    }
+    if material.is_empty() {
+        None
+    } else {
+        let digest = Sha256::digest(&material);
+        Some(
+            digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        )
+    }
+}
+
+/// Headers that must never be replayed from a recording:
+/// framing headers would corrupt the replayed response (a
+/// crafted capsule can spell them "Content-Length" — the
+/// check is case-insensitive), and hop-by-hop headers belong
+/// to the original connection, not this one.
+fn replayable_header(name: &str) -> bool {
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+    )
+}
+
+/// Rebuild an absolute https URI from a Host header value.
+/// The Host header is client-controlled: a value like
+/// "good.example@evil.example" would otherwise redirect the
+/// upstream dial (and TLS verification) to evil.example
+/// while looking like good.example. Only a plain authority
+/// that round-trips exactly is accepted.
+fn rebuild_https_uri(host: &str, path: &str) -> Option<hudsucker::hyper::Uri> {
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| matches!(b, b'@' | b'/' | b'?' | b'#' | b'%' | b'\\') || b <= b' ')
+    {
+        return None;
+    }
+    let uri: hudsucker::hyper::Uri = format!("https://{host}{path}").parse().ok()?;
+    let authority = uri.authority()?;
+    if authority.as_str().eq_ignore_ascii_case(host) {
+        Some(uri)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -242,22 +455,42 @@ impl HttpHandler for ProxyHandler {
         req: Request<Body>,
     ) -> RequestOrResponse {
         let (mut parts, body) = req.into_parts();
-        let (bytes, truncated) = collect_body(body).await;
-        if truncated {
-            let too_big = Response::builder()
-                .status(StatusCode::PAYLOAD_TOO_LARGE)
-                .header("x-matd-source", "body-too-large")
-                .body(Body::from(
-                    "MATD: request body exceeds 64MiB interception cap; not forwarded",
-                ))
-                .unwrap_or_else(|_| {
-                    Response::builder()
-                        .status(StatusCode::PAYLOAD_TOO_LARGE)
-                        .body(Body::empty())
-                        .unwrap()
-                });
-            return RequestOrResponse::Response(too_big);
-        }
+        let bytes = match collect_body(body).await {
+            CollectOutcome::Complete(bytes) => bytes,
+            CollectOutcome::TooLarge => {
+                let too_big = Response::builder()
+                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                    .header("x-matd-source", "body-too-large")
+                    .body(Body::from(
+                        "MATD: request body exceeds 64MiB interception cap; not forwarded",
+                    ))
+                    .unwrap_or_else(|_| {
+                        Response::builder()
+                            .status(StatusCode::PAYLOAD_TOO_LARGE)
+                            .body(Body::empty())
+                            .unwrap()
+                    });
+                return RequestOrResponse::Response(too_big);
+            }
+            CollectOutcome::Failed => {
+                // Partial request body: forwarding it under the
+                // original content-length would hang or corrupt
+                // the upstream request.
+                let failed = Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .header("x-matd-source", "body-read-failed")
+                    .body(Body::from(
+                        "MATD: request body stream failed; not forwarded",
+                    ))
+                    .unwrap_or_else(|_| {
+                        Response::builder()
+                            .status(StatusCode::BAD_GATEWAY)
+                            .body(Body::empty())
+                            .unwrap()
+                    });
+                return RequestOrResponse::Response(failed);
+            }
+        };
         if parts.method.as_str() == "CONNECT" {
             // Tunnel setup for HTTPS, not an effect. The real request
             // arrives inside the tunnel and is intercepted there.
@@ -265,32 +498,8 @@ impl HttpHandler for ProxyHandler {
         }
         let has_idempotency_key = parts.headers.contains_key("idempotency-key");
         // Bind the recording to the caller's identity without
-        // storing credentials: hash authorization + cookie.
-        let auth_fingerprint = {
-            use sha2::{Digest, Sha256};
-            let mut material = String::new();
-            for name in ["authorization", "cookie"] {
-                if let Some(value) = parts.headers.get(name) {
-                    if let Ok(value) = value.to_str() {
-                        material.push_str(name);
-                        material.push('=');
-                        material.push_str(value);
-                        material.push(';');
-                    }
-                }
-            }
-            if material.is_empty() {
-                None
-            } else {
-                let digest = Sha256::digest(material.as_bytes());
-                Some(
-                    digest
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>(),
-                )
-            }
-        };
+        // storing credentials: hash every credential header.
+        let auth_fingerprint = auth_fingerprint(&parts.headers);
         self.current_agent = crate::identity::infer_agent(
             parts
                 .headers
@@ -304,7 +513,15 @@ impl HttpHandler for ProxyHandler {
             target: parts.uri.to_string(),
             body: body_to_value(&bytes),
             class: classify_http_target(
-                parts.method.as_str(),
+                // A GET carrying X-HTTP-Method-Override: DELETE
+                // is executed as a delete by many frameworks;
+                // classify by the effective method.
+                parts
+                    .headers
+                    .get("x-http-method-override")
+                    .or_else(|| parts.headers.get("x-method-override"))
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_else(|| parts.method.as_str()),
                 &parts.uri.to_string(),
                 has_idempotency_key,
             ),
@@ -333,18 +550,22 @@ impl HttpHandler for ProxyHandler {
                             hudsucker::hyper::header::HeaderName::from_bytes(name.as_bytes())
                                 .is_ok()
                                 && hudsucker::hyper::header::HeaderValue::from_str(value).is_ok();
-                        if valid && name != "content-length" && name != "transfer-encoding" {
+                        if valid && replayable_header(name) {
                             builder = builder.header(name.as_str(), value.as_str());
                         }
                     }
-                    if !response.headers.contains_key("content-type") {
+                    if !response
+                        .headers
+                        .keys()
+                        .any(|name| name.eq_ignore_ascii_case("content-type"))
+                    {
                         builder = builder.header("content-type", "application/json");
                     }
                     let replay_bytes = response
                         .body_base64
                         .as_deref()
                         .and_then(base64_decode)
-                        .unwrap_or_else(|| value_to_body(&response.body).into_bytes());
+                        .unwrap_or_else(|| value_to_body(&response.body));
                     let replayed = builder.body(Body::from(replay_bytes)).unwrap_or_else(|_| {
                         Response::builder()
                             .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -441,7 +662,7 @@ impl HttpHandler for ProxyHandler {
                     .path_and_query()
                     .map(|pq| pq.as_str())
                     .unwrap_or("/");
-                if let Ok(uri) = format!("https://{host}{path}").parse() {
+                if let Some(uri) = rebuild_https_uri(host, path) {
                     parts.uri = uri;
                 }
             }
@@ -468,25 +689,37 @@ impl HttpHandler for ProxyHandler {
 
     async fn handle_response(&mut self, _ctx: &HttpContext, res: Response<Body>) -> Response<Body> {
         let (parts, body) = res.into_parts();
-        let (bytes, truncated) = collect_body(body).await;
-        if truncated {
-            // Do not hand the client a partial body under the
-            // original content-length, and do not record it as
-            // if it were the whole response.
-            self.pending = None;
-            return Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .header("x-matd-source", "body-too-large")
-                .body(Body::from(
-                    "MATD: response body exceeds 64MiB interception cap",
-                ))
-                .unwrap_or_else(|_| {
-                    Response::builder()
-                        .status(StatusCode::BAD_GATEWAY)
-                        .body(Body::empty())
-                        .unwrap()
-                });
-        }
+        let bytes = match collect_body(body).await {
+            CollectOutcome::Complete(bytes) => bytes,
+            outcome => {
+                // Do not hand the client a partial body under
+                // the original content-length, and do not
+                // record it as if it were the whole response.
+                // This covers both the size cap and a stream
+                // that errored mid-body.
+                self.pending = None;
+                let (source, message) = match outcome {
+                    CollectOutcome::TooLarge => (
+                        "body-too-large",
+                        "MATD: response body exceeds 64MiB interception cap",
+                    ),
+                    _ => (
+                        "body-read-failed",
+                        "MATD: response body stream failed mid-body",
+                    ),
+                };
+                return Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .header("x-matd-source", source)
+                    .body(Body::from(message))
+                    .unwrap_or_else(|_| {
+                        Response::builder()
+                            .status(StatusCode::BAD_GATEWAY)
+                            .body(Body::empty())
+                            .unwrap()
+                    });
+            }
+        };
         if let Some((effect, agent)) = self.finish_request() {
             if self.mode == GatewayMode::Record {
                 let headers = parts
@@ -529,7 +762,26 @@ impl HttpHandler for ProxyHandler {
 /// the owner's machine; only the certificate is meant to be trusted
 /// by the agent's HTTP client. Never share the key file.
 pub fn load_or_create_ca(cert_path: &Path, key_path: &Path) -> std::io::Result<RcgenAuthority> {
+    // A half-present pair means something already went wrong
+    // (interrupted setup, deleted key, planted file). Silently
+    // generating a fresh pair would overwrite the surviving
+    // half — destroying a CA clients may already trust, or
+    // following a planted symlink — so refuse and let the
+    // owner sort it out.
+    if cert_path.exists() != key_path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "MATD CA cert/key pair is incomplete; refusing to overwrite the surviving file",
+        ));
+    }
     let (cert_pem, key_pair) = if cert_path.exists() && key_path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A key file created by older versions or copied
+            // with loose permissions must not stay readable.
+            std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600))?;
+        }
         let cert_pem = std::fs::read_to_string(cert_path)?;
         let key_pem = std::fs::read_to_string(key_path)?;
         let key_pair = KeyPair::from_pem(&key_pem)
@@ -550,23 +802,49 @@ pub fn load_or_create_ca(cert_path: &Path, key_path: &Path) -> std::io::Result<R
             .self_signed(&key_pair)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         let cert_pem = cert.pem();
-        if let Some(parent) = cert_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        for path in [cert_path, key_path] {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
         }
-        std::fs::write(cert_path, &cert_pem)?;
+        // create_new for both files: never follow a pre-planted
+        // symlink (including a dangling one, which exists()
+        // reports as absent) onto an unrelated file.
+        {
+            use std::io::Write as _;
+            let mut cert_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(cert_path)?;
+            if let Err(e) = cert_file.write_all(cert_pem.as_bytes()) {
+                drop(cert_file);
+                let _ = std::fs::remove_file(cert_path);
+                return Err(e);
+            }
+        }
         {
             // Create the key owner-only from the first byte;
             // chmod after write leaves a readable window.
             let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
+            options.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
             use std::io::Write as _;
-            let mut key_file = options.open(key_path)?;
-            key_file.write_all(key_pair.serialize_pem().as_bytes())?;
+            let write_key = (|| -> std::io::Result<()> {
+                let mut key_file = options.open(key_path)?;
+                key_file.write_all(key_pair.serialize_pem().as_bytes())
+            })();
+            if let Err(e) = write_key {
+                // Do not leave a half pair behind.
+                let _ = std::fs::remove_file(key_path);
+                let _ = std::fs::remove_file(cert_path);
+                return Err(e);
+            }
         }
         #[cfg(unix)]
         {
@@ -694,5 +972,96 @@ mod tests {
         assert_eq!(effect1.target, "http://example.com/first");
         assert_eq!(agent1, "Planner AI");
         assert!(first.finish_request().is_none());
+    }
+    #[tokio::test]
+    async fn collect_body_stream_error_is_not_a_partial_body() {
+        use hudsucker::futures::stream;
+        let body = Body::from_stream(stream::iter(vec![
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"partial")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            )),
+        ]));
+        assert!(matches!(collect_body(body).await, CollectOutcome::Failed));
+
+        let body = Body::from_stream(stream::iter(vec![Ok::<_, std::io::Error>(
+            bytes::Bytes::from_static(b"whole"),
+        )]));
+        match collect_body(body).await {
+            CollectOutcome::Complete(bytes) => assert_eq!(&bytes[..], b"whole"),
+            _ => panic!("complete stream must collect"),
+        }
+    }
+
+    #[test]
+    fn auth_fingerprint_covers_api_key_headers_and_raw_bytes() {
+        use hudsucker::hyper::header::{HeaderMap, HeaderValue};
+        let mut a = HeaderMap::new();
+        a.insert("x-api-key", HeaderValue::from_static("key-one"));
+        let mut b = HeaderMap::new();
+        b.insert("x-api-key", HeaderValue::from_static("key-two"));
+        assert_ne!(auth_fingerprint(&a), auth_fingerprint(&b));
+        assert!(auth_fingerprint(&a).is_some());
+
+        // Non-UTF8 credential values must still differ.
+        let mut c = HeaderMap::new();
+        c.insert(
+            "authorization",
+            HeaderValue::from_bytes(&[0xff, 0x80]).unwrap(),
+        );
+        let mut d = HeaderMap::new();
+        d.insert(
+            "authorization",
+            HeaderValue::from_bytes(&[0xff, 0x81]).unwrap(),
+        );
+        assert_ne!(auth_fingerprint(&c), auth_fingerprint(&d));
+        assert_eq!(auth_fingerprint(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn replay_headers_and_host_rebuild_reject_smuggling() {
+        assert!(!replayable_header("Content-Length"));
+        assert!(!replayable_header("TRANSFER-ENCODING"));
+        assert!(!replayable_header("Connection"));
+        assert!(replayable_header("content-type"));
+
+        assert!(rebuild_https_uri("api.example.com", "/v1").is_some());
+        assert!(rebuild_https_uri("api.example.com:8443", "/v1").is_some());
+        // Userinfo smuggling would dial evil.example.
+        assert!(rebuild_https_uri("good.example@evil.example", "/v1").is_none());
+        assert!(rebuild_https_uri("evil.example/path", "/v1").is_none());
+        assert!(rebuild_https_uri("", "/v1").is_none());
+    }
+    #[test]
+    fn binary_bodies_hash_distinctly_and_round_trip() {
+        // Different invalid-UTF8 bodies must not collapse onto
+        // the same lossy replacement-character string.
+        let a = body_to_value(&[0xff, 0x01]);
+        let b = body_to_value(&[0xfe, 0x01]);
+        assert_ne!(a, b);
+        assert_eq!(value_to_body(&a), vec![0xff, 0x01]);
+        assert_eq!(value_to_body(&body_to_value(b"plain")), b"plain");
+    }
+
+    #[test]
+    fn fingerprint_binds_content_type_and_idempotency_key() {
+        use hudsucker::hyper::header::{HeaderMap, HeaderValue};
+        let mut json_headers = HeaderMap::new();
+        json_headers.insert("content-type", HeaderValue::from_static("application/json"));
+        let mut form_headers = HeaderMap::new();
+        form_headers.insert(
+            "content-type",
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        assert_ne!(
+            auth_fingerprint(&json_headers),
+            auth_fingerprint(&form_headers)
+        );
+        let mut key1 = HeaderMap::new();
+        key1.insert("idempotency-key", HeaderValue::from_static("k1"));
+        let mut key2 = HeaderMap::new();
+        key2.insert("idempotency-key", HeaderValue::from_static("k2"));
+        assert_ne!(auth_fingerprint(&key1), auth_fingerprint(&key2));
     }
 }

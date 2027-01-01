@@ -38,6 +38,15 @@ impl Dag {
         parents: &[EventId],
         payload: Value,
     ) -> EventId {
+        // Duplicate parents carry no extra causality; storing
+        // them would inflate indegrees and ancestor walks.
+        let mut unique_parents: Vec<EventId> = Vec::with_capacity(parents.len());
+        for parent in parents {
+            if !unique_parents.contains(parent) {
+                unique_parents.push(*parent);
+            }
+        }
+        let parents = &unique_parents[..];
         let mut clock = VectorClock::new();
         for parent in parents {
             let parent_event = self
@@ -84,12 +93,26 @@ impl Dag {
     /// events that must be replayed to reach this point in history.
     /// This is the fork point for a new timeline branch.
     pub fn ancestors(&self, id: EventId) -> BTreeSet<EventId> {
+        // Only events that exist: a crafted/deserialized DAG
+        // can name parents (or a fork point) that are not in
+        // the graph, and replaying a phantom id is never right.
+        let by_id: BTreeMap<EventId, &Event> =
+            self.events.iter().map(|event| (event.id, event)).collect();
         let mut seen = BTreeSet::new();
+        if !by_id.contains_key(&id) {
+            return seen;
+        }
         let mut stack = vec![id];
         while let Some(current) = stack.pop() {
             if seen.insert(current) {
-                if let Some(event) = self.get(current) {
-                    stack.extend(event.parents.iter().copied());
+                if let Some(event) = by_id.get(&current) {
+                    stack.extend(
+                        event
+                            .parents
+                            .iter()
+                            .copied()
+                            .filter(|parent| by_id.contains_key(parent)),
+                    );
                 }
             }
         }
@@ -110,37 +133,72 @@ impl Dag {
         // identical tie-breaking.
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
+        // Index by id, not position: a deserialized/crafted DAG
+        // may have non-sequential or duplicate ids, parents
+        // that do not exist, self-parents, or even a cycle.
+        // The schedule must still contain every unique event
+        // exactly once instead of silently dropping the ones
+        // Kahn's algorithm could not reach.
+        let mut by_id: BTreeMap<EventId, &Event> = BTreeMap::new();
+        for event in &self.events {
+            by_id.entry(event.id).or_insert(event);
+        }
         let mut indegree: BTreeMap<EventId, usize> = BTreeMap::new();
         let mut children: BTreeMap<EventId, Vec<EventId>> = BTreeMap::new();
-        for event in &self.events {
-            indegree.insert(event.id, event.parents.len());
-            for parent in &event.parents {
-                children.entry(*parent).or_default().push(event.id);
+        for event in by_id.values() {
+            let mut parents: Vec<EventId> = event
+                .parents
+                .iter()
+                .copied()
+                .filter(|parent| *parent != event.id && by_id.contains_key(parent))
+                .collect();
+            parents.sort_unstable();
+            parents.dedup();
+            indegree.insert(event.id, parents.len());
+            for parent in parents {
+                children.entry(parent).or_default().push(event.id);
             }
         }
-        let key = |dag: &Dag, id: EventId| {
-            let event = dag.get(id).expect("ready event exists");
+        let key = |id: EventId| {
+            let event = by_id[&id];
             Reverse((event.clock.lamport_sum(), event.agent.clone(), id))
         };
         let mut ready: BinaryHeap<_> = indegree
             .iter()
             .filter(|(_, degree)| **degree == 0)
-            .map(|(id, _)| key(self, *id))
+            .map(|(id, _)| key(*id))
             .collect();
-        let mut order = Vec::with_capacity(self.events.len());
+        let mut order = Vec::with_capacity(by_id.len());
+        let mut scheduled: BTreeSet<EventId> = BTreeSet::new();
         while let Some(Reverse((_, _, next))) = ready.pop() {
             order.push(next);
+            scheduled.insert(next);
             if let Some(kids) = children.get(&next) {
                 for kid in kids {
                     let degree = indegree.get_mut(kid).expect("child tracked");
                     *degree -= 1;
                     if *degree == 0 {
-                        ready.push(key(self, *kid));
+                        ready.push(key(*kid));
                     }
                 }
             }
         }
-        debug_assert_eq!(order.len(), self.events.len(), "DAG must be acyclic");
+        if order.len() < by_id.len() {
+            // Cycle in a crafted graph: append the unreachable
+            // remainder in the same deterministic key order
+            // rather than losing those events from replay.
+            let mut rest: Vec<EventId> = by_id
+                .keys()
+                .copied()
+                .filter(|id| !scheduled.contains(id))
+                .collect();
+            rest.sort_by_key(|id| {
+                let event = by_id[id];
+                (event.clock.lamport_sum(), event.agent.clone(), *id)
+            });
+            order.extend(rest);
+        }
+        debug_assert_eq!(order.len(), by_id.len());
         order
     }
 }

@@ -88,6 +88,41 @@ const SECRET_KEY_PARTS: &[&str] = &[
     "x-auth",
 ];
 
+/// `name=value` secret assignment in a URL query / log token.
+/// The name must start at a boundary so "monkey=banana" does
+/// not trip the "key=" rule.
+fn contains_secret_assignment(lowered: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "api_key=",
+        "api-key=",
+        "apikey=",
+        "access_token=",
+        "refresh_token=",
+        "auth_token=",
+        "token=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "client_secret=",
+        "private_key=",
+        "authorization=",
+        "auth=",
+        "session_id=",
+        "cookie=",
+        "access-key=",
+        "key=",
+    ];
+    NAMES.iter().any(|name| {
+        lowered.match_indices(name).any(|(index, _)| {
+            index == 0
+                || matches!(
+                    lowered.as_bytes()[index - 1],
+                    b'?' | b'&' | b';' | b',' | b'\'' | b'"' | b'(' | b'[' | b'{' | b' '
+                )
+        })
+    })
+}
+
 /// Recursively redact secret-looking fields. A debug capsule is meant
 /// to be handed to another developer; it must never carry live keys.
 /// Returns the number of fields redacted.
@@ -95,19 +130,56 @@ pub fn redact_value(value: &mut Value) -> usize {
     match value {
         Value::Object(map) => {
             let mut count = 0;
-            for (key, child) in map.iter_mut() {
+            // Keys are free text too: {"user@example.com": ...}
+            // or a token used as a map key must not survive.
+            let taken = std::mem::take(map);
+            for (key, mut child) in taken {
+                let (scrubbed_key, key_hits) = scrub_text(&key);
+                count += key_hits;
+                let key = scrubbed_key;
                 let lowered = key.to_lowercase();
-                if SECRET_KEY_PARTS.iter().any(|part| lowered.contains(part)) {
-                    *child = Value::String("[REDACTED]".to_string());
+                // Whole-segment matches for short words that
+                // would false-positive as substrings: "auth"
+                // is a credential field, "author" is not;
+                // "session"/"private"/"bearer" likewise.
+                let segment_secret =
+                    lowered
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|segment| {
+                            matches!(
+                                segment,
+                                "auth"
+                                    | "bearer"
+                                    | "private"
+                                    | "session"
+                                    | "credential"
+                                    | "credentials"
+                            )
+                        });
+                if segment_secret || SECRET_KEY_PARTS.iter().any(|part| lowered.contains(part)) {
+                    child = Value::String("[REDACTED]".to_string());
                     count += 1;
                 } else {
-                    count += redact_value(child);
+                    count += redact_value(&mut child);
+                }
+                if map.insert(key, child).is_some() {
+                    // Two keys scrubbed to the same name.
+                    count += 1;
                 }
             }
             count
         }
         Value::Array(items) => items.iter_mut().map(redact_value).sum(),
         Value::String(text) => {
+            // A PEM private key embedded in a payload string:
+            // token scrubbing would leave the header and any
+            // low-entropy key lines behind. Replace the whole
+            // string. (Text attachments keep the stricter
+            // refuse-to-save path in save_capsule.)
+            if scan_binary_for_secrets(text.as_bytes()) == Some("PEM private key") {
+                *text = "[REDACTED]".to_string();
+                return 1;
+            }
             let lowered = text.to_lowercase();
             let looks_like_key = lowered.starts_with("bearer ")
                 || text.starts_with("sk-")
@@ -120,12 +192,7 @@ pub fn redact_value(value: &mut Value) -> usize {
             if looks_like_key {
                 *text = "[REDACTED]".to_string();
                 1
-            } else if lowered.contains("api_key=")
-                || lowered.contains("apikey=")
-                || lowered.contains("access_token=")
-                || lowered.contains("token=")
-                || lowered.contains("password=")
-            {
+            } else if contains_secret_assignment(&lowered) {
                 // Secret embedded in a URL query string.
                 *text = "[REDACTED URL]".to_string();
                 1
@@ -224,6 +291,8 @@ pub fn scrub_text(text: &str) -> (String, usize) {
     let text = &text_owned;
     let mut hits = card_hits;
     let mut out = String::with_capacity(text.len());
+    let mut previous_was_bearer = false;
+    let mut previous_was_authorization = false;
     for token in text.split_inclusive(|c: char| c.is_whitespace()) {
         let core = token.trim();
         let digits: String = core.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -234,16 +303,43 @@ pub fn scrub_text(text: &str) -> (String, usize) {
             && luhn_ok(&digits);
         let is_email =
             core.contains('@') && core.rsplit('@').next().is_some_and(|d| d.contains('.'));
+        // Boundary-aware: "task-force" contains "sk-" but is
+        // not a key; "key=sk-..." and "\"sk-...\"" are.
         let is_key = [
             "sk-", "sk-proj-", "ghp_", "gho_", "AKIA", "xoxb-", "xoxp-", "AIza",
         ]
         .iter()
-        .any(|prefix| core.contains(prefix));
+        .any(|prefix| {
+            core.match_indices(prefix).any(|(index, _)| {
+                index == 0
+                    || !core.as_bytes()[index - 1].is_ascii_alphanumeric()
+                        && core.as_bytes()[index - 1] != b'-'
+                        && core.as_bytes()[index - 1] != b'_'
+            })
+        })
+            // Every pattern the binary scanner knows (GitHub
+            // fine-grained PATs, GitLab, Slack xoxa/xoxr/xoxs,
+            // AWS ASIA, embedded JWTs, ...) must also be
+            // scrubbed from free text: event payloads and
+            // recording bodies only pass through here, never
+            // through the fail-closed attachment scan.
+            || scan_binary_for_secrets(core.as_bytes()).is_some()
+            // "secret=...", "api-key=..." and friends embedded
+            // in a token (URL query, log line, header dump).
+            || contains_secret_assignment(&core.to_lowercase())
+            // "Bearer <token>" / "Basic <base64>": the token
+            // itself may be short, dotted, or slash-bearing,
+            // so shape checks alone miss it.
+            || (previous_was_bearer && core.len() >= 4);
         let is_high_entropy = core.len() >= 32
             && core
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
             && shannon_entropy(core) > 4.2;
+        let bare = core.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        previous_was_bearer = bare.eq_ignore_ascii_case("bearer")
+            || (previous_was_authorization && bare.eq_ignore_ascii_case("basic"));
+        previous_was_authorization = bare.eq_ignore_ascii_case("authorization");
         if is_card || is_email || is_key || is_high_entropy {
             hits += 1;
             out.push_str("[REDACTED]");
@@ -500,11 +596,20 @@ fn scan_zstd_stream(bytes: &[u8], depth: usize) -> Option<&'static str> {
                 if total > MAX_DECOMPRESSED_SCAN {
                     return Some("oversized decompressed attachment (cannot fully scan)");
                 }
+                if first && archive_magic(&chunk[..n]) {
+                    return Some("compressed/archive attachment (cannot scan)");
+                }
                 // A CAS object wrapping another zstd file: scan
                 // the inner stream too (bounded depth and
                 // buffer; oversized nested streams fail closed
                 // instead of being buffered into memory).
-                if first && depth < 3 && chunk[..n].starts_with(ZSTD_MAGIC) {
+                if first && chunk[..n].starts_with(ZSTD_MAGIC) {
+                    if depth >= 3 {
+                        // Too deeply nested to scan: fail
+                        // closed instead of scanning the inner
+                        // compressed bytes and calling it clean.
+                        return Some("deeply nested zstd attachment (cannot fully scan)");
+                    }
                     const MAX_NESTED_BUFFER: u64 = 256 * 1024 * 1024;
                     let mut inner = chunk[..n].to_vec();
                     let mut rest = Vec::new();
@@ -540,7 +645,29 @@ fn scan_zstd_stream(bytes: &[u8], depth: usize) -> Option<&'static str> {
     None
 }
 
+/// Compressed/archive containers whose contents this scanner
+/// cannot see into. A secret inside a zip/gzip attachment is
+/// invisible to a raw byte scan, so these fail closed (the
+/// owner can still override with --allow-binary-secrets)
+/// instead of being waved through as "clean".
+fn archive_magic(bytes: &[u8]) -> bool {
+    const MAGICS: &[&[u8]] = &[
+        &[0x1f, 0x8b],                         // gzip
+        b"PK\x03\x04",                         // zip
+        b"PK\x05\x06",                         // empty zip
+        b"PK\x07\x08",                         // spanned zip
+        &[0xfd, b'7', b'z', b'X', b'Z', 0x00], // xz
+        b"BZh",                                // bzip2
+        &[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c], // 7z
+        b"Rar!\x1a\x07",                       // rar
+    ];
+    MAGICS.iter().any(|magic| bytes.starts_with(magic))
+}
+
 fn scan_attachment_for_secrets_depth(bytes: &[u8], depth: usize) -> Option<&'static str> {
+    if archive_magic(bytes) {
+        return Some("compressed/archive attachment (cannot scan)");
+    }
     if bytes.starts_with(ZSTD_MAGIC) {
         // Compressed bytes hide plaintext patterns; the
         // decompressed scan is the one that matters. (A raw
@@ -622,6 +749,18 @@ fn cleanup_db(path: &Path) {
     let _ = fs::remove_file(path.with_extension("db-shm"));
 }
 
+/// Removes a temp DB (and WAL sidecars) on every exit path.
+/// The save/load bodies use `?` freely; without a guard, any
+/// error after the temp DB is created leaks a plaintext copy
+/// of the session into the shared temp directory.
+struct TempDbGuard(PathBuf);
+
+impl Drop for TempDbGuard {
+    fn drop(&mut self) {
+        cleanup_db(&self.0);
+    }
+}
+
 /// Options for `save_capsule_with_options`.
 #[derive(Clone, Copy, Debug)]
 pub struct SaveOptions {
@@ -672,20 +811,76 @@ pub fn save_capsule_with_options(
     let mut events: Vec<Event> = session.dag.events().to_vec();
     let mut recordings: BTreeMap<String, EffectResponse> = session.gateway.recordings().clone();
     let mut redactions = 0;
+    // Coverage channel names are written verbatim; scrub them
+    // like every other free-text field when redacting.
+    let mut coverage: Vec<(String, ChannelStatus)> = session
+        .coverage
+        .entries()
+        .map(|(channel, status)| (channel.clone(), *status))
+        .collect();
     if redact {
         for event in &mut events {
             redactions += redact_value(&mut event.payload);
+            // Agent/kind are free text too: an agent named by
+            // email address or a kind carrying a token would
+            // otherwise ride into a shareable capsule.
+            let (agent, hits) = scrub_text(&event.agent);
+            event.agent = agent;
+            redactions += hits;
+            let (kind, hits) = scrub_text(&event.kind);
+            event.kind = kind;
+            redactions += hits;
+        }
+        for (channel, _) in &mut coverage {
+            let (scrubbed, hits) = scrub_text(channel);
+            *channel = scrubbed;
+            redactions += hits;
         }
         for response in recordings.values_mut() {
             redactions += redact_value(&mut response.body);
             for (name, value) in response.headers.iter_mut() {
                 let lowered = name.to_lowercase();
-                if lowered.contains("cookie")
-                    || lowered.contains("authorization")
-                    || lowered.contains("token")
+                if [
+                    "cookie",
+                    "authorization",
+                    "token",
+                    "api-key",
+                    "apikey",
+                    "api_key",
+                    "secret",
+                    "password",
+                    "credential",
+                    "session",
+                    "private",
+                ]
+                .iter()
+                .any(|part| lowered.contains(part))
                 {
                     *value = "[REDACTED]".to_string();
                     redactions += 1;
+                } else {
+                    let (scrubbed, hits) = scrub_text(value);
+                    *value = scrubbed;
+                    redactions += hits;
+                }
+            }
+            // The exact-bytes body bypasses JSON redaction: a
+            // non-UTF8 response carrying a key would otherwise
+            // be shared base64-encoded. Recordings are not
+            // content-addressed, so they can be rewritten.
+            if let Some(encoded) = &response.body_base64 {
+                match crate::proxy::base64_decode(encoded) {
+                    Some(bytes) if scan_attachment_for_secrets(&bytes).is_some() => {
+                        response.body_base64 = Some(crate::proxy::base64_encode(b"[REDACTED]"));
+                        redactions += 1;
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Undecodable bytes cannot be scanned;
+                        // fail closed and drop them.
+                        response.body_base64 = None;
+                        redactions += 1;
+                    }
                 }
             }
         }
@@ -698,11 +893,29 @@ pub fn save_capsule_with_options(
     // because rewriting those bytes would corrupt the CAS
     // content hash. The error names the attachment and the
     // pattern kind, never the secret value.
-    let mut prepared_attachments: Vec<(&String, Vec<u8>)> =
+    let mut prepared_attachments: Vec<(String, Vec<u8>)> =
         Vec::with_capacity(session.attachments.len());
     for (name, bytes) in &session.attachments {
+        // Attachment names are free text too (a file named by
+        // email or token); scrub before they enter the capsule.
+        let stored_name = if redact {
+            let (scrubbed, hits) = scrub_text(name);
+            redactions += hits;
+            scrubbed
+        } else {
+            name.clone()
+        };
+        if prepared_attachments
+            .iter()
+            .any(|(existing, _)| *existing == stored_name)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "attachment names collide after redaction; refusing to save",
+            ));
+        }
         if !redact {
-            prepared_attachments.push((name, bytes.clone()));
+            prepared_attachments.push((stored_name, bytes.clone()));
             continue;
         }
         let refuse = |kind: &str| {
@@ -728,7 +941,7 @@ pub fn save_capsule_with_options(
                     return Err(refuse(kind));
                 }
             }
-            prepared_attachments.push((name, scrubbed));
+            prepared_attachments.push((stored_name, scrubbed));
             continue;
         }
         if !options.allow_binary_secrets {
@@ -736,10 +949,11 @@ pub fn save_capsule_with_options(
                 return Err(refuse(kind));
             }
         }
-        prepared_attachments.push((name, bytes.clone()));
+        prepared_attachments.push((stored_name, bytes.clone()));
     }
 
     let db_path = create_temp_db("save")?;
+    let _db_guard = TempDbGuard(db_path.clone());
     let db_bytes = {
         let conn = Connection::open(&db_path).map_err(io::Error::other)?;
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -789,7 +1003,7 @@ pub fn save_capsule_with_options(
             )
             .map_err(io::Error::other)?;
         }
-        for (channel, status) in session.coverage.entries() {
+        for (channel, status) in &coverage {
             conn.execute(
                 "INSERT INTO coverage (channel, status) VALUES (?1, ?2)",
                 params![channel, status_name(*status)],
@@ -834,18 +1048,30 @@ pub fn save_capsule_with_options(
         path.with_extension(format!("matd.tmp-{}-{unique}", std::process::id()))
     };
     let capsule_bytes = {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        file.write_all(MAGIC)?;
-        file.write_all(&(header_json.len() as u32).to_le_bytes())?;
-        file.write_all(&header_json)?;
-        file.write_all(&compressed)?;
-        file.sync_all()?;
-        file.metadata()?.len()
+        let write = (|| -> io::Result<u64> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            file.write_all(MAGIC)?;
+            file.write_all(&(header_json.len() as u32).to_le_bytes())?;
+            file.write_all(&header_json)?;
+            file.write_all(&compressed)?;
+            file.sync_all()?;
+            Ok(file.metadata()?.len())
+        })();
+        match write {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(e);
+            }
+        }
     };
-    fs::rename(&temp_path, path)?;
+    if let Err(e) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
+    }
 
     Ok(SaveReport {
         path: path.to_path_buf(),
@@ -856,8 +1082,26 @@ pub fn save_capsule_with_options(
 
 /// Load a capsule, verifying integrity before trusting its history.
 pub fn load_capsule(path: &Path) -> io::Result<Session> {
+    // Bound the read itself: the decompressed DB is capped at
+    // 512 MiB below, so a capsule file far beyond that can
+    // only be a memory-exhaustion attempt, not a real session.
+    const MAX_CAPSULE_BYTES: u64 = 640 * 1024 * 1024;
+    if fs::metadata(path)?.len() > MAX_CAPSULE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "capsule file exceeds maximum size",
+        ));
+    }
     let mut raw = Vec::new();
-    fs::File::open(path)?.read_to_end(&mut raw)?;
+    fs::File::open(path)?
+        .take(MAX_CAPSULE_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_CAPSULE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "capsule file exceeds maximum size",
+        ));
+    }
     if !raw.starts_with(MAGIC) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -900,6 +1144,7 @@ pub fn load_capsule(path: &Path) -> io::Result<Session> {
     }
 
     let db_path = create_temp_db("load")?;
+    let _db_guard = TempDbGuard(db_path.clone());
     fs::write(&db_path, &db_bytes)?;
     let session = {
         let conn = Connection::open(&db_path).map_err(io::Error::other)?;
@@ -1007,4 +1252,53 @@ pub fn load_capsule(path: &Path) -> io::Result<Session> {
     };
     cleanup_db(&db_path);
     Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db_files() -> usize {
+        let prefix = format!("matd-load-{}-", std::process::id());
+        fs::read_dir(std::env::temp_dir())
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// A capsule that fails validation after the temp DB is
+    /// created must not leak a plaintext DB into the shared
+    /// temp directory.
+    #[test]
+    fn failed_load_does_not_leak_temp_db() {
+        let dir = std::env::temp_dir().join(format!("matd-storage-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.matd");
+        save_capsule(&Session::default(), &path, true).unwrap();
+        // Tamper with the header event count: integrity of the
+        // DB still checks out, so load proceeds to the count
+        // validation that runs after temp DB creation.
+        let raw = fs::read(&path).unwrap();
+        let header_len =
+            u32::from_le_bytes(raw[MAGIC.len()..MAGIC.len() + 4].try_into().unwrap()) as usize;
+        let mut header: Value =
+            serde_json::from_slice(&raw[MAGIC.len() + 4..MAGIC.len() + 4 + header_len]).unwrap();
+        header["events"] = serde_json::json!(999);
+        let header_json = serde_json::to_vec(&header).unwrap();
+        let mut tampered = Vec::new();
+        tampered.extend_from_slice(MAGIC);
+        tampered.extend_from_slice(&(header_json.len() as u32).to_le_bytes());
+        tampered.extend_from_slice(&header_json);
+        tampered.extend_from_slice(&raw[MAGIC.len() + 4 + header_len..]);
+        fs::write(&path, &tampered).unwrap();
+
+        let before = temp_db_files();
+        assert!(load_capsule(&path).is_err());
+        assert_eq!(temp_db_files(), before, "temp DB leaked on failed load");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -84,7 +84,9 @@ pub fn diff_branches(a: &[Event], b: &[Event], fork_at: usize) -> TreeDiff {
                 Vec::new(),
             ),
             (Some(left), Some(right)) => {
-                if right.kind.contains("breakpoint") && !left.kind.contains("breakpoint") {
+                if right.kind.to_lowercase().contains("breakpoint")
+                    && !left.kind.to_lowercase().contains("breakpoint")
+                {
                     (
                         DiffTier::Broken,
                         "breakpoint appeared in branch B".to_string(),
@@ -99,7 +101,20 @@ pub fn diff_branches(a: &[Event], b: &[Event], fork_at: usize) -> TreeDiff {
                         ),
                         Vec::new(),
                     )
-                } else if left.payload != right.payload {
+                } else if !same_parents(&left.parents, &right.parents) {
+                    // Same agent/kind/payload but rewired causality is
+                    // not "identical": the step now depends on a
+                    // different history, which the tier docs promise
+                    // to surface (Same requires parents shape).
+                    (
+                        DiffTier::Broken,
+                        format!(
+                            "step changed parents: {:?} -> {:?}",
+                            left.parents, right.parents
+                        ),
+                        Vec::new(),
+                    )
+                } else if !payload_equal(&left.payload, &right.payload) {
                     let keys = changed_keys(&left.payload, &right.payload);
                     (
                         DiffTier::Changed,
@@ -136,11 +151,63 @@ pub fn diff_branches(a: &[Event], b: &[Event], fork_at: usize) -> TreeDiff {
     diff
 }
 
+fn same_parents(a: &[u64], b: &[u64]) -> bool {
+    // Parent order carries no causal meaning; compare as sets.
+    let mut left: Vec<u64> = a.to_vec();
+    let mut right: Vec<u64> = b.to_vec();
+    left.sort_unstable();
+    left.dedup();
+    right.sort_unstable();
+    right.dedup();
+    left == right
+}
+
+/// JSON equality with numeric coercion: producers in other
+/// languages emit `1500.0` where Rust recorded `1500`; that is
+/// the same amount, not a payload change. Integers above 2^53
+/// still compare exactly via the i64/u64 paths.
+pub(crate) fn payload_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(left), Value::Number(right)) => {
+            if left == right {
+                return true;
+            }
+            match (left.as_i64(), right.as_i64(), left.as_u64(), right.as_u64()) {
+                (Some(x), Some(y), _, _) => x == y,
+                (_, _, Some(x), Some(y)) => x == y,
+                _ => match (left.as_f64(), right.as_f64()) {
+                    (Some(x), Some(y)) => x.is_finite() && y.is_finite() && x == y,
+                    _ => false,
+                },
+            }
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right.iter())
+                    .all(|(x, y)| payload_equal(x, y))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| {
+                    right
+                        .get(key)
+                        .is_some_and(|other| payload_equal(value, other))
+                })
+        }
+        _ => a == b,
+    }
+}
+
 fn changed_keys(a: &Value, b: &Value) -> Vec<String> {
     let mut keys = Vec::new();
     if let (Value::Object(left), Value::Object(right)) = (a, b) {
         for (key, value) in left {
-            if right.get(key) != Some(value) {
+            if !right
+                .get(key)
+                .is_some_and(|other| payload_equal(value, other))
+            {
                 keys.push(key.clone());
             }
         }

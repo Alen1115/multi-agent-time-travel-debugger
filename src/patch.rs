@@ -20,7 +20,14 @@ pub fn find_origin(workspace: &Path, prompt: &str) -> Option<PromptOrigin> {
         .map(str::trim)
         .find(|line| line.len() >= 12)?;
     let mut stack = vec![workspace.to_path_buf()];
+    // Bound the walk: a huge tree (or bind-mount loop, which
+    // symlink checks cannot see) must not hang the CLI forever.
+    let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
+        visited += 1;
+        if visited > 20_000 {
+            return None;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -39,7 +46,10 @@ pub fn find_origin(workspace: &Path, prompt: &str) -> Option<PromptOrigin> {
                     stack.push(path);
                 }
             } else if matches!(
-                path.extension().and_then(|e| e.to_str()),
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
                 Some("py" | "ts" | "js" | "tsx" | "rs" | "md" | "txt" | "json" | "yaml" | "yml")
             ) {
                 // Skip huge files: prompts do not live in 10MB blobs.
@@ -67,12 +77,31 @@ pub fn find_origin(workspace: &Path, prompt: &str) -> Option<PromptOrigin> {
 }
 
 /// Unified diff replacing the old prompt line with the new one.
+/// Every old line is `-`-prefixed and every new line
+/// `+`-prefixed (a multi-line prompt previously emitted its
+/// tail lines bare, corrupting the patch and letting prompt
+/// text forge diff headers), with a real hunk header.
 pub fn make_patch(origin: &PromptOrigin, old_line: &str, new_prompt: &str) -> String {
+    // A filename may legally contain newlines on Unix; it must
+    // not forge extra diff headers.
+    let file: String = origin.file.chars().filter(|c| !c.is_control()).collect();
+    let old_lines: Vec<&str> = if old_line.is_empty() {
+        vec![""]
+    } else {
+        old_line.lines().collect()
+    };
+    let new_lines: Vec<&str> = new_prompt.lines().collect();
     let mut out = format!(
-        "--- a/{}\n+++ b/{}\n@@ line {} @@\n-{}\n",
-        origin.file, origin.file, origin.line, old_line
+        "--- a/{file}\n+++ b/{file}\n@@ -{},{} +{},{} @@\n",
+        origin.line,
+        old_lines.len(),
+        origin.line,
+        new_lines.len()
     );
-    for line in new_prompt.lines() {
+    for line in &old_lines {
+        out.push_str(&format!("-{line}\n"));
+    }
+    for line in &new_lines {
         out.push_str(&format!("+{line}\n"));
     }
     out

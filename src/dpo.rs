@@ -20,17 +20,33 @@ pub struct DpoPair {
     pub rejected: String,
 }
 
+fn scrub(text: &str) -> String {
+    crate::storage::scrub_text(text).0
+}
+
+/// Render one event for training data. The payload goes through
+/// structured redaction first (values under password/api_key/
+/// token-like keys), because free-text scrubbing alone cannot
+/// tell that `{"password":"hunter2"}` is a secret: the value
+/// matches no known key prefix and is not high-entropy.
+fn render_event(event: &Event) -> String {
+    let mut payload = event.payload.clone();
+    crate::storage::redact_value(&mut payload);
+    scrub(&format!("{}:{} {}", event.agent, event.kind, payload))
+}
+
 /// Build contrast pairs from a failed branch A and the fixed
 /// branch B. Only divergent steps become pairs; the shared
 /// prefix is the prompt context.
 pub fn pairs_from_branches(failed: &[Event], fixed: &[Event], fork_at: usize) -> Vec<DpoPair> {
+    // A fork point past either branch would put divergent (or
+    // chosen) steps into the prompt context, leaking the answer
+    // into the training prompt. Clamp to the real shared prefix.
+    let fork_at = fork_at.min(failed.len()).min(fixed.len());
     let diff = diff_branches(failed, fixed, fork_at);
-    let context: Vec<String> = fixed
-        .iter()
-        .take(fork_at)
-        .map(|event| format!("{}:{} {}", event.agent, event.kind, event.payload))
-        .collect();
-    let prompt = context.join("\n");
+    let context: Vec<String> = fixed.iter().take(fork_at).map(render_event).collect();
+    // Scrub the shared prompt once, not once per pair.
+    let prompt = scrub(&context.join("\n"));
     let mut pairs = Vec::new();
     for node in &diff.nodes {
         if node.tier == DiffTier::Same || node.index < fork_at {
@@ -39,20 +55,24 @@ pub fn pairs_from_branches(failed: &[Event], fixed: &[Event], fork_at: usize) ->
         let (Some(rejected), Some(chosen)) = (&node.a, &node.b) else {
             continue;
         };
-        // Training data must never carry real secrets/PII.
-        let scrub = |text: String| crate::storage::scrub_text(&text).0;
+        let chosen_text = render_event(chosen);
+        let rejected_text = render_event(rejected);
+        // If redaction/scrubbing erased the only difference
+        // (e.g. the branches differ only in a secret value),
+        // chosen == rejected: a contrast pair with no contrast
+        // is harmful training data, not a pair.
+        if chosen_text == rejected_text {
+            continue;
+        }
         pairs.push(DpoPair {
             step: node.index,
-            agent: chosen.agent.clone(),
-            prompt: scrub(prompt.clone()),
-            chosen: scrub(format!(
-                "{}:{} {}",
-                chosen.agent, chosen.kind, chosen.payload
-            )),
-            rejected: scrub(format!(
-                "{}:{} {}",
-                rejected.agent, rejected.kind, rejected.payload
-            )),
+            // Agent names are capsule-controlled text and can
+            // themselves be an email or key; metadata is exported
+            // too, so it gets the same scrubbing.
+            agent: scrub(&chosen.agent),
+            prompt: prompt.clone(),
+            chosen: chosen_text,
+            rejected: rejected_text,
         });
     }
     pairs
@@ -63,14 +83,16 @@ pub fn to_jsonl(pairs: &[DpoPair]) -> String {
     pairs
         .iter()
         .map(|pair| {
+            // Scrub again at export: a DpoPair built by hand must
+            // not bypass the redaction pairs_from_branches does.
             json!({
-                "prompt": pair.prompt,
-                "chosen": pair.chosen,
-                "rejected": pair.rejected,
+                "prompt": scrub(&pair.prompt),
+                "chosen": scrub(&pair.chosen),
+                "rejected": scrub(&pair.rejected),
                 "metadata": {
                     "source": "matd",
                     "step": pair.step,
-                    "agent": pair.agent,
+                    "agent": scrub(&pair.agent),
                     "kind": "step-level-dpo",
                 }
             })

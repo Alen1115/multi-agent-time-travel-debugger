@@ -82,26 +82,61 @@ pub struct ChaosBranch {
     pub seed: u64,
 }
 
+/// Upper bound on generated branches. A plan is a script list,
+/// not a workload: an unbounded count from CLI input is an OOM.
+pub const MAX_BRANCHES: usize = 10_000;
+
+fn xorshift64star(state: &mut u64) -> u64 {
+    // xorshift64*: deterministic, no external RNG. State 0 is a
+    // fixed point, so a seed/index pair that XORs to 0 must be
+    // reseeded instead of emitting an all-zero stream.
+    if *state == 0 {
+        *state = 0x9E37_79B9_7F4A_7C15;
+    }
+    *state ^= *state >> 12;
+    *state ^= *state << 25;
+    *state ^= *state >> 27;
+    state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
 /// Generate `count` deterministic disaster scripts from a node.
 /// Same seed + count + fork point = same scripts, every run.
+/// Faults are dealt from a seeded shuffle of all eight faults,
+/// reshuffled per block, so every block of 8 branches injects
+/// each edge case exactly once instead of rolling independently
+/// (which could repeat one fault and never try another).
+/// `count` is capped at [`MAX_BRANCHES`].
 pub fn plan_branches(fork_at: usize, count: usize, seed: u64) -> Vec<ChaosBranch> {
-    let faults = Fault::all();
-    (0..count)
-        .map(|index| {
-            let mut state = seed ^ (index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            // xorshift64*: deterministic, no external RNG.
-            state ^= state >> 12;
-            state ^= state << 25;
-            state ^= state >> 27;
-            let roll = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
-            ChaosBranch {
+    let count = count.min(MAX_BRANCHES);
+    let mut branches = Vec::with_capacity(count);
+    let mut index = 0usize;
+    while index < count {
+        let block = (index / Fault::all().len()) as u64;
+        let mut state = seed
+            ^ block.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (fork_at as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let mut faults = Fault::all();
+        // Fisher-Yates with the deterministic stream.
+        for i in (1..faults.len()).rev() {
+            let roll = xorshift64star(&mut state);
+            faults.swap(i, (roll % (i as u64 + 1)) as usize);
+        }
+        for fault in faults {
+            if index >= count {
+                break;
+            }
+            let branch_seed =
+                xorshift64star(&mut state) ^ (index as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+            branches.push(ChaosBranch {
                 index,
                 fork_at,
-                fault: faults[(roll % faults.len() as u64) as usize],
-                seed: roll,
-            }
-        })
-        .collect()
+                fault,
+                seed: branch_seed,
+            });
+            index += 1;
+        }
+    }
+    branches
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

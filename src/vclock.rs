@@ -48,7 +48,14 @@ impl FrozenEnvironment {
     }
 
     pub fn from_json(bytes: &[u8]) -> Option<Self> {
-        serde_json::from_slice(bytes).ok()
+        let parsed: Self = serde_json::from_slice(bytes).ok()?;
+        // A crafted capsule must not inject an absurd epoch
+        // into the replayed program's environment (children
+        // reject or overflow on SOURCE_DATE_EPOCH past 2100).
+        if parsed.epoch_seconds > 4_102_444_800 {
+            return None;
+        }
+        Some(parsed)
     }
 }
 
@@ -60,7 +67,16 @@ pub struct DeterministicRng {
 
 impl DeterministicRng {
     pub fn new(seed: u64) -> Self {
-        Self { state: seed.max(1) }
+        // SplitMix64 finalizer: seed 0 must not alias seed 1
+        // (xorshift state can never be 0), and nearby seeds
+        // (42, 43) should not produce correlated streams.
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        state = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        state = (state ^ (state >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        state ^= state >> 31;
+        Self {
+            state: state.max(1),
+        }
     }
 
     pub fn next_u64(&mut self) -> u64 {

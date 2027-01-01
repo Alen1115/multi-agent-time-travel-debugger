@@ -56,6 +56,12 @@ impl ReplayScheduler {
     }
 
     pub fn from_order(order: Vec<EventId>) -> Self {
+        // A duplicated id (crafted capsule, caller bug) could
+        // never complete twice: the second occurrence's waiter
+        // sees the id already completed and returns false, so
+        // the schedule deadlocks unfinished. Keep first only.
+        let mut seen = BTreeSet::new();
+        let order: Vec<EventId> = order.into_iter().filter(|id| seen.insert(*id)).collect();
         Self {
             order,
             state: Mutex::new(SchedulerState {
@@ -125,7 +131,12 @@ impl ReplayScheduler {
         if !self.order.contains(&event_id) {
             return true;
         }
-        let deadline = std::time::Instant::now() + timeout;
+        // checked_add: `Instant + Duration::MAX` panics.
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| {
+                std::time::Instant::now() + std::time::Duration::from_secs(86_400 * 365)
+            });
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if state.completed.contains(&event_id) {

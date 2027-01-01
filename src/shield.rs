@@ -68,44 +68,161 @@ pub struct ShieldVerdict {
     pub reason: String,
 }
 
-fn amount_in(value: &Value) -> Option<f64> {
-    match value {
-        Value::Object(map) => {
-            for key in ["amount", "total", "value", "usd", "price", "cost"] {
-                if let Some(amount) = map.get(key).and_then(|v| {
-                    v.as_f64().or_else(|| {
-                        // "2000" / "$2,000.00" as a string is
-                        // still a large transfer.
-                        v.as_str().and_then(|s| {
-                            s.trim()
-                                .trim_start_matches('$')
-                                .replace(',', "")
-                                .parse::<f64>()
-                                .ok()
-                        })
-                    })
-                }) {
-                    return Some(amount);
-                }
-            }
-            // Stripe-style minor units: 200000 cents = $2000.
-            for key in ["amount_cents", "cents"] {
-                if let Some(cents) = map.get(key).and_then(|v| v.as_f64()) {
-                    return Some(cents / 100.0);
-                }
-            }
-            map.values().find_map(amount_in)
+/// Parse an amount written as a string: "2000", "$2,000.00",
+/// "2000 USD", "USD 2000", "€2_000" are all still amounts.
+fn parse_amount_str(text: &str) -> Option<f64> {
+    let mut cleaned: String = text
+        .trim()
+        .chars()
+        .filter(|ch| !matches!(ch, '$' | '€' | '£' | '¥' | ',' | '_' | ' ' | '\t'))
+        .collect();
+    // Strip a leading/trailing 3-letter currency code.
+    for _ in 0..2 {
+        let upper = cleaned.to_uppercase();
+        if upper.len() > 3
+            && upper[..3].chars().all(|ch| ch.is_ascii_alphabetic())
+            && upper[3..].starts_with(|ch: char| ch.is_ascii_digit() || ch == '-' || ch == '+')
+        {
+            cleaned = cleaned[3..].to_string();
+        } else if upper.len() > 3
+            && upper[upper.len() - 3..]
+                .chars()
+                .all(|ch| ch.is_ascii_alphabetic())
+            && upper[..upper.len() - 3].ends_with(|ch: char| ch.is_ascii_digit() || ch == '.')
+        {
+            cleaned.truncate(cleaned.len() - 3);
+        } else {
+            break;
         }
-        Value::Array(items) => items.iter().find_map(amount_in),
+    }
+    cleaned
+        .parse::<f64>()
+        .ok()
+        .filter(|amount| amount.is_finite())
+}
+
+/// Largest numeric magnitude anywhere in a subtree (numbers and
+/// numeric strings). Used under an amount-like key, where the
+/// value may be nested: {"amount": {"value": 5000}}.
+fn max_number_in(value: &Value, depth: usize) -> Option<f64> {
+    if depth > 64 {
+        return None;
+    }
+    match value {
+        Value::Number(number) => number.as_f64().filter(|n| n.is_finite()).map(f64::abs),
+        Value::String(text) => parse_amount_str(text).map(f64::abs),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| max_number_in(item, depth + 1))
+            .fold(None, |best: Option<f64>, amount| {
+                Some(best.map_or(amount, |b| b.max(amount)))
+            }),
+        Value::Object(map) => map
+            .values()
+            .filter_map(|item| max_number_in(item, depth + 1))
+            .fold(None, |best: Option<f64>, amount| {
+                Some(best.map_or(amount, |b| b.max(amount)))
+            }),
         _ => None,
     }
+}
+
+fn normalized_key(key: &str) -> String {
+    key.to_lowercase()
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .collect()
+}
+
+/// The largest amount-like field anywhere in the action.
+///
+/// Taking the *first* amount field (the old behavior) is a
+/// bypass: {"tool":"transfer","amount":5,"total":500000} or a
+/// small decoy amount ahead of the real one in a nested object
+/// or array reads as a small transfer. Key matching is
+/// case/separator-insensitive and covers compound names
+/// ("Amount", "amount_usd", "paymentAmount", "grand_total"),
+/// because the producer's naming is not under our control.
+/// Magnitude is compared, so a -5000 "transfer" also freezes
+/// for a human instead of sailing under the ceiling.
+fn amount_in(value: &Value) -> Option<f64> {
+    fn walk(value: &Value, depth: usize) -> Option<f64> {
+        if depth > 64 {
+            return None;
+        }
+        match value {
+            Value::Object(map) => {
+                let mut best: Option<f64> = None;
+                let mut consider = |candidate: Option<f64>| {
+                    if let Some(amount) = candidate {
+                        best = Some(best.map_or(amount, |b: f64| b.max(amount)));
+                    }
+                };
+                for (key, child) in map {
+                    let key = normalized_key(key);
+                    // Stripe-style minor units: 200000 cents = $2000.
+                    if key.ends_with("cents") || key == "centamount" {
+                        consider(max_number_in(child, depth + 1).map(|cents| cents / 100.0));
+                    } else if matches!(
+                        key.as_str(),
+                        "amount"
+                            | "total"
+                            | "value"
+                            | "usd"
+                            | "price"
+                            | "cost"
+                            | "amt"
+                            | "sum"
+                            | "payment"
+                            | "subtotal"
+                    ) || key.contains("amount")
+                        || key.ends_with("total")
+                        || key.starts_with("price")
+                        || key.ends_with("price")
+                        || key.starts_with("cost")
+                        || key.ends_with("cost")
+                    {
+                        consider(max_number_in(child, depth + 1));
+                    } else {
+                        consider(walk(child, depth + 1));
+                    }
+                }
+                best
+            }
+            Value::Array(items) => items
+                .iter()
+                .filter_map(|item| walk(item, depth + 1))
+                .fold(None, |best: Option<f64>, amount| {
+                    Some(best.map_or(amount, |b| b.max(amount)))
+                }),
+            _ => None,
+        }
+    }
+    walk(value, 0)
 }
 
 /// Normalize for pattern matching so "drop/**/table",
 /// "delete  from" and "DROP\nTABLE" cannot slip past a
 /// substring check that only knows single-space forms.
-fn normalize_text(text: &str) -> String {
-    let lowered = text.to_lowercase();
+/// Also folds fullwidth ASCII and strips zero-width characters,
+/// which render identically but defeat substring matching.
+/// With `strip_line_comments`, SQL `--`/`#` comments to end of
+/// line become a space ("drop--x\ntable"); callers check both
+/// variants so comment stripping can never hide a pattern that
+/// the unstripped text would have caught.
+fn normalize_text(text: &str, strip_line_comments: bool) -> String {
+    let folded: String = text
+        .chars()
+        .filter_map(|ch| match ch {
+            // Zero-width / soft hyphen: invisible separators.
+            '\u{200b}'..='\u{200d}' | '\u{feff}' | '\u{00ad}' => None,
+            // Fullwidth ASCII and ideographic space.
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0).or(Some(ch)),
+            '\u{3000}' => Some(' '),
+            _ => Some(ch),
+        })
+        .collect();
+    let lowered = folded.to_lowercase();
     let mut cleaned = String::with_capacity(lowered.len());
     let mut chars = lowered.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -120,13 +237,68 @@ fn normalize_text(text: &str) -> String {
                 prev = c;
             }
             cleaned.push(' ');
-        } else if ch.is_whitespace() {
+        } else if strip_line_comments && ((ch == '-' && chars.peek() == Some(&'-')) || ch == '#') {
+            // SQL line comment -> single space.
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    break;
+                }
+            }
+            cleaned.push(' ');
+        } else if ch.is_whitespace() || ch.is_control() {
             cleaned.push(' ');
         } else {
             cleaned.push(ch);
         }
     }
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Every string (keys and values) in the action, normalized.
+/// Matching per-string matters: in serialized JSON a real
+/// newline is the two characters `\` + `n`, so "DROP\nTABLE"
+/// never contains "drop table" as serialized text.
+fn haystacks(action: &Value) -> Vec<String> {
+    fn collect<'a>(value: &'a Value, out: &mut Vec<&'a str>, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        match value {
+            Value::String(text) => out.push(text),
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, out, depth + 1);
+                }
+            }
+            Value::Object(map) => {
+                for (key, child) in map {
+                    out.push(key);
+                    collect(child, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut raw = Vec::new();
+    collect(action, &mut raw, 0);
+    // Serialized form too, with JSON whitespace escapes decoded,
+    // so patterns spanning JSON structure still match.
+    let serialized = action
+        .to_string()
+        .replace("\\n", " ")
+        .replace("\\r", " ")
+        .replace("\\t", " ");
+    let mut normalized = Vec::with_capacity(raw.len() + 1);
+    for text in raw.into_iter().chain(std::iter::once(serialized.as_str())) {
+        normalized.push(normalize_text(text, false));
+        // The comment-stripped variant only differs when a line
+        // comment marker is present; skip the second pass (and
+        // its allocation) on the common live-proxy path.
+        if text.contains("--") || text.contains('#') {
+            normalized.push(normalize_text(text, true));
+        }
+    }
+    normalized
 }
 
 /// Speculative preview: evaluate the proposed action plus the
@@ -138,19 +310,40 @@ pub fn preview(
     red_lines: &[RedLine],
     preview_steps: usize,
 ) -> ShieldVerdict {
+    // Normalize patterns once. A pattern that normalizes to
+    // empty ("", "   ", "/*x*/") must be skipped: every string
+    // contains "", so it would trip on every action.
+    let prepared: Vec<(&RedLine, Vec<String>)> = red_lines
+        .iter()
+        .map(|line| {
+            (
+                line,
+                line.patterns
+                    .iter()
+                    .map(|pattern| normalize_text(pattern, false))
+                    .filter(|pattern| !pattern.is_empty())
+                    .collect(),
+            )
+        })
+        .collect();
     let mut tripped = Vec::new();
     let mut check = |action: &Value| {
-        let text = normalize_text(&action.to_string());
-        for line in red_lines {
-            let pattern_hit = line
-                .patterns
+        let texts = haystacks(action);
+        let amount = amount_in(action);
+        for (line, patterns) in &prepared {
+            let pattern_hit = patterns
                 .iter()
-                .any(|pattern| text.contains(&normalize_text(pattern)));
+                .any(|pattern| texts.iter().any(|text| text.contains(pattern.as_str())));
             if !pattern_hit {
                 continue;
             }
             let amount_hit = match line.max_amount {
-                Some(ceiling) => amount_in(action).is_some_and(|amount| amount > ceiling),
+                // A non-finite ceiling (NaN) must fail closed,
+                // not silently disable the line.
+                Some(ceiling) if ceiling.is_finite() => {
+                    amount.is_some_and(|amount| amount > ceiling)
+                }
+                Some(_) => true,
                 None => true,
             };
             if amount_hit && !tripped.contains(&line.name) {
@@ -159,9 +352,11 @@ pub fn preview(
         }
     };
     check(proposed);
-    for action in downstream.iter().take(preview_steps) {
+    let previewed = preview_steps.min(downstream.len());
+    for action in downstream.iter().take(previewed) {
         check(action);
     }
+    let preview_steps = previewed;
     if tripped.is_empty() {
         ShieldVerdict {
             decision: ShieldDecision::Allow,
