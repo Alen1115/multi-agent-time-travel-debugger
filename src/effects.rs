@@ -191,7 +191,7 @@ pub fn normalize_percent(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(value) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+            if let Ok(value) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("zz"), 16) {
                 let ch = value as char;
                 if ch.is_ascii_alphanumeric() || "-._~".contains(ch) {
                     out.push(ch);

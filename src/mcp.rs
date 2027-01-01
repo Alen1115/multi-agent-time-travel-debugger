@@ -14,13 +14,13 @@ pub fn classify_tool(name: &str) -> EffectClass {
     // read-only tool. Split on separators and camelCase humps.
     let mut segments: Vec<String> = Vec::new();
     let mut current = String::new();
-    for ch in name.chars() {
+    let chars: Vec<char> = name.chars().collect();
+    for (i, ch) in chars.iter().enumerate() {
+        let ch = *ch;
         if ch.is_ascii_alphanumeric() {
+            let next_lower = chars.get(i+1).is_some_and(|n| n.is_ascii_lowercase());
             if ch.is_ascii_uppercase()
-                && current
-                    .chars()
-                    .last()
-                    .is_some_and(|c| c.is_ascii_lowercase())
+                && current.chars().last().is_some_and(|c| c.is_ascii_lowercase() || (c.is_ascii_uppercase() && next_lower))
             {
                 segments.push(current.to_lowercase());
                 current = String::new();

@@ -214,7 +214,7 @@ pub fn is_secret_file(name: &str) -> bool {
         || lower == "kubeconfig"
         || lower.ends_with(".tfstate")
         || lower.contains(".tfstate.")
-        || lower == "matd-ca-key.pem"
+        || lower == "matd-ca-key.pem" || lower.ends_with(".env") || lower == "secrets.yaml" || lower == "secrets.yml" || lower.contains("credentials") || lower.ends_with(".p8") || lower.ends_with(".der") || lower.ends_with(".kdbx") || lower.ends_with(".ovpn") || lower.ends_with(".tfvars") || lower == "config" && false
 }
 
 /// A manifest path is safe to restore only as a plain relative
@@ -227,9 +227,11 @@ fn manifest_path_unsafe(relative: &str) -> bool {
     relative.is_empty()
         || relative.contains('\\')
         || Path::new(relative).is_absolute()
-        || relative
-            .split('/')
-            .any(|part| part == ".." || part.is_empty())
+        || relative.split('/').any(|part| {
+            part == ".." || part == "." || part.is_empty()
+                || DEFAULT_IGNORE.contains(&part)
+                || is_secret_file(part)
+        })
 }
 
 /// Refuse if any component of `workspace/relative` that

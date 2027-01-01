@@ -44,7 +44,7 @@ impl RedLine {
             },
             RedLine {
                 name: "large-transfer".into(),
-                patterns: vec!["transfer".into(), "charge".into(), "payout".into()],
+                patterns: vec!["transfer".into(), "charge".into(), "payout".into(), "pay".into(), "send money".into(), "send_money".into(), "wire".into(), "debit".into(), "withdraw".into(), "payment".into()],
                 max_amount: Some(1000.0),
             },
         ]
@@ -80,8 +80,10 @@ fn parse_amount_str(text: &str) -> Option<f64> {
     for _ in 0..2 {
         let upper = cleaned.to_uppercase();
         if upper.len() > 3
+            && upper.is_char_boundary(3)
             && upper[..3].chars().all(|ch| ch.is_ascii_alphabetic())
             && upper[3..].starts_with(|ch: char| ch.is_ascii_digit() || ch == '-' || ch == '+')
+            && cleaned.is_char_boundary(3)
         {
             cleaned = cleaned[3..].to_string();
         } else if upper.len() > 3

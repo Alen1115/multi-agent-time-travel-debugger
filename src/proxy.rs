@@ -82,6 +82,7 @@ pub fn classify_http_target(method: &str, target: &str, has_idempotency_key: boo
         "patch",
         "mint",
         "sign",
+        "buy","book","move","debit","redeem","claim","activate","suspend","ban","logout","unsubscribe","invite","install","start","stop","trigger","notify","email","post","enable","disable","lock","add","set",
     ];
     // Match whole path/query segments, not substrings:
     // "payload.example.com" must not trip the "pay" rule,
@@ -92,7 +93,7 @@ pub fn classify_http_target(method: &str, target: &str, has_idempotency_key: boo
     // Rails-style method override: GET /users/1?_method=delete
     // is a delete wearing a GET costume.
     let decoded = crate::effects::normalize_percent(target);
-    if let Some(index) = decoded.to_lowercase().find("_method=") {
+    if let Some(index) = decoded.to_lowercase().rfind("_method=") {
         let value: String = decoded[index + "_method=".len()..]
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric())
@@ -339,6 +340,7 @@ fn auth_fingerprint(headers: &hudsucker::hyper::header::HeaderMap) -> Option<Str
 /// check is case-insensitive), and hop-by-hop headers belong
 /// to the original connection, not this one.
 fn replayable_header(name: &str) -> bool {
+    if matches!(name.to_ascii_lowercase().as_str(), "set-cookie"|"location"|"strict-transport-security"|"access-control-allow-origin"|"refresh"|"alt-svc") { return false; }
     !matches!(
         name.to_ascii_lowercase().as_str(),
         "content-length"
@@ -508,23 +510,34 @@ impl HttpHandler for ProxyHandler {
             &body_to_value(&bytes),
             &self.agent,
         );
+        // Bind recording to host: MITM requests arrive path-only,
+        // so without Host two banks' /v1/me collide and replay
+        // leaks across hosts.
+        let bound_target = if parts.uri.authority().is_some() {
+            parts.uri.to_string()
+        } else if let Some(host) = parts.headers.get("host").and_then(|v| v.to_str().ok()) {
+            format!("https://{}{}", host, parts.uri)
+        } else {
+            parts.uri.to_string()
+        };
         let effect = EffectRequest {
             method: parts.method.to_string(),
-            target: parts.uri.to_string(),
+            target: bound_target.clone(),
             body: body_to_value(&bytes),
-            class: classify_http_target(
-                // A GET carrying X-HTTP-Method-Override: DELETE
-                // is executed as a delete by many frameworks;
-                // classify by the effective method.
-                parts
-                    .headers
-                    .get("x-http-method-override")
+            class: {
+                // Override can upgrade (GET+DELETE) but never
+                // downgrade (POST+GET stays dangerous).
+                let real = classify_http_target(parts.method.as_str(), &bound_target, has_idempotency_key);
+                let over = parts.headers.get("x-http-method-override")
                     .or_else(|| parts.headers.get("x-method-override"))
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or_else(|| parts.method.as_str()),
-                &parts.uri.to_string(),
-                has_idempotency_key,
-            ),
+                    .or_else(|| parts.headers.get("x-original-method"))
+                    .and_then(|v| v.to_str().ok())
+                    .map(|m| classify_http_target(m.trim(), &bound_target, has_idempotency_key));
+                match over {
+                    Some(EffectClass::Dangerous) => EffectClass::Dangerous,
+                    _ => real,
+                }
+            },
             auth_fingerprint,
         };
 
