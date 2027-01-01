@@ -2032,6 +2032,7 @@ fn embedded_asset(relative: &str) -> Option<&'static [u8]> {
         "index.html" => Some(include_bytes!("../assets/index.html")),
         "assets/ui.js" => Some(include_bytes!("../assets/ui.js")),
         "assets/ui.css" => Some(include_bytes!("../assets/ui.css")),
+        "favicon.svg" => Some(include_bytes!("../assets/favicon.svg")),
         _ => None,
     }
 }
@@ -2241,6 +2242,8 @@ fn serve_ui_asset(dist: &std::path::Path, relative: &str) -> (&'static str, &'st
             "text/javascript"
         } else if name.ends_with(".css") {
             "text/css"
+        } else if name.ends_with(".svg") {
+            "image/svg+xml"
         } else {
             "application/octet-stream"
         }
@@ -2259,6 +2262,12 @@ fn serve_ui_asset(dist: &std::path::Path, relative: &str) -> (&'static str, &'st
         });
     if unsafe_path {
         return ("400 Bad Request", "text/plain", b"bad path".to_vec());
+    }
+    // Embedded assets win: a stale ui/dist folder next to the
+    // binary must never shadow the shipped UI (it once served an
+    // old index.html without the favicon). Dist only fills gaps.
+    if let Some(bytes) = embedded_asset(relative) {
+        return ("200 OK", content_type(relative), bytes.to_vec());
     }
     if let (Ok(dist_canonical), Ok(target_canonical)) = (
         std::fs::canonicalize(dist),
