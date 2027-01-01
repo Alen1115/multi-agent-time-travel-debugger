@@ -8,6 +8,12 @@ replayed without repeating irreversible side effects.
 
 ## Install (one line, no Rust, no Node)
 
+Windows (winget, once the package is approved):
+
+```powershell
+winget install Alen1115.MATD
+```
+
 Windows (PowerShell):
 
 ```powershell
