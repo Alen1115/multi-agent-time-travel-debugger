@@ -63,6 +63,17 @@ pub fn checksum_matches(bytes: &[u8], checksum_file: &str) -> bool {
     !expected.is_empty() && sha256_hex(bytes).eq_ignore_ascii_case(expected)
 }
 
+/// Numeric semver compare so update never downgrades
+/// (e.g. running a dev build newer than the latest release).
+pub fn is_newer(candidate: &str, current: &str) -> bool {
+    let parse = |s: &str| -> Vec<u64> {
+        s.split(['.', '-'])
+            .map(|p| p.parse().unwrap_or(0))
+            .collect()
+    };
+    parse(candidate) > parse(current)
+}
+
 pub fn run_update() {
     let asset = match asset_name() {
         Some(a) => a,
@@ -83,7 +94,7 @@ pub fn run_update() {
         }
     };
     let latest = tag.trim_start_matches('v');
-    if latest == VERSION {
+    if !is_newer(latest, VERSION) {
         println!("matd {VERSION} is already the latest version.");
         return;
     }
@@ -157,6 +168,14 @@ fn _unused(_: &dyn Read) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_compare_never_downgrades() {
+        assert!(is_newer("0.1.2", "0.1.1"));
+        assert!(is_newer("0.2.0", "0.1.9"));
+        assert!(!is_newer("0.1.1", "0.1.2"));
+        assert!(!is_newer("0.1.2", "0.1.2"));
+    }
 
     #[test]
     fn checksum_file_formats() {

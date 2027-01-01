@@ -12,12 +12,12 @@ Muse 這邊的環境驗證不了。驗證前不要宣稱這些已確認可用。
      並通過 windows-gnu 目標編譯檢查。
    - 需要在 ReFS/Dev Drive 磁碟區實測 clone_file 回傳
      Reflinked 且內容正確；NTFS 上應自動退回複製。
-3. **上傳 GitHub**：等主人明說才上傳，尚未授權。
+3. ~~上傳 GitHub~~：2027-01-01 已公開，v0.1.2 已發布。
 4. **macOS clonefile**：無 Mac 可測，程式已實作待驗證。
 5. **真實 Agent 框架整合**：Python adapter 已用鴨子型別測試，
    真 LangGraph 環境未實測。
 6. **Windows 下載警告（SmartScreen）**：未簽章的 .exe 下載/執行時
    Windows 會警告「不明發行者」。零成本解法：專案公開後申請
-   SignPath.io 開源免費簽章，或提交 Microsoft Store / winget；
+   SignPath Foundation 免費簽章已於 2027-01-01 申請、收到確認信，審核中；
    或累積下載信譽後警告自然消失。付費簽章憑證違反零成本原則，
    不採用。簽章前不要宣稱「無警告」。
