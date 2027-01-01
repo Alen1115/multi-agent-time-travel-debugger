@@ -256,19 +256,38 @@ is consistent even while an agent holds the database open in
 WAL mode; `-wal`/`-shm` sidecars are folded in, never stored
 separately, and stale sidecars are removed on restore.
 
-Standalone database services are not snapshotted. For SQLite
-there is a real connection layer, `matd::txsandbox::SqliteTxSandbox`
-(also `matd db-sandbox <db.sqlite>`, SQL on stdin, meta-commands
-`.rewind <step>` / `.recorded` / `.commit` / `.discard`): agent
-writes execute inside one uncommitted transaction, rewind really
-rolls back and replays the recorded writes up to the target step,
-agent `COMMIT`/multi-statement input is blocked before it reaches
-the database, and only an explicit commit makes anything
-permanent (EOF/drop rolls back). For Postgres, `TxSandbox`
-produces the same statement plan to send over your own
-connection — no Postgres/Redis driver is bundled, so that path
-is plan-only, not a live connection. For full isolation, run
-the database in a Docker container per session.
+Standalone database services are not snapshotted; instead
+`matd db-sandbox` opens a real connection and keeps agent
+writes uncommitted until you say `.commit` (commands on stdin,
+meta-commands `.rewind <step>` / `.recorded` / `.commit` /
+`.discard` / `.quit`; EOF/drop rolls back):
+
+```sh
+matd db-sandbox app.sqlite
+matd db-sandbox postgres://alice@db.example.com:5432/shop   # password via PGPASSWORD
+matd db-sandbox redis://cache.example.com:6379/0            # password via REDISCLI_AUTH
+matd db-sandbox rediss://cache.example.com:6380/0           # TLS
+```
+
+SQLite and Postgres run agent writes inside one uncommitted
+transaction; rewind really rolls back and replays the recorded
+writes up to the target step; agent `COMMIT`/multi-statement
+input is blocked before it reaches the database; after a commit
+or discard a fresh sandbox transaction opens, so later writes
+never autocommit. Postgres speaks the wire protocol directly
+(no driver dependency): cleartext/MD5/SCRAM-SHA-256 auth,
+`sslmode=prefer|require|disable` in the URL (TLS certificates
+verified; private CA via `MATD_UPSTREAM_CA`), simple queries
+with text rows. Not supported: prepared statements, COPY,
+LISTEN/NOTIFY, client certificates, GSS/SSPI auth. A statement
+error aborts the Postgres transaction until `.rewind`, same as
+psql. Redis queues commands in `MULTI`: nothing executes or is
+visible until `.commit` (`EXEC`), `.discard` is `DISCARD`,
+rewind re-queues up to the step, and queued reads cannot see
+queued writes (their real replies arrive at `EXEC`) — that is
+Redis `MULTI` semantics. Agent `EXEC`/`FLUSHALL`/admin/script
+commands are blocked before they reach the server. For full
+isolation, run the database in a Docker container per session.
 
 ## Regression diff and Pin & Assert
 
@@ -342,8 +361,24 @@ matd dream session.matd --at 4 --variants 50 -- python my_agents.py
 # and may write $MATD_RESULT_FILE as JSON
 # {"agent":"agent","kind":"matd:result","payload":{"ok":true,"tokens":123}}
 # to report its outcome/cost for pin scoring.
-# Variant generation is deterministic strategy mutation (no
-# built-in meta-optimizer LLM; your command may use one).
+# Variant generation: deterministic strategy mutation by
+# default, or plug in your own meta-optimizer (MATD ships no
+# model and no key). Either an OpenAI-compatible LLM endpoint
+# (OpenAI, local Ollama/LM Studio, a gateway):
+#   MATD_OPTIMIZER_URL=https://api.openai.com/v1/chat/completions
+#   MATD_OPTIMIZER_MODEL=<your model>
+#   MATD_OPTIMIZER_API_KEY=<your key, sent only to that URL>
+# (plain http:// is accepted only for localhost, so a key
+# cannot cross the network in cleartext; --optimizer-url /
+# --optimizer-model flags override the environment), or a
+# local command that reads {"base_prompt","count","seed"} JSON
+# on stdin and prints a JSON array of variant prompts:
+#   MATD_OPTIMIZER_COMMAND="python my_optimizer.py"
+# (--optimizer-command "<cmd>" flag works too; no shell is
+# involved). Optimizer output is untrusted text: count, size,
+# duplicates are enforced, any shortfall or failure is filled
+# with fixed strategies, and the printed note says which
+# source produced the variants.
 # `matd dream session.matd --offline` only scores variants
 # against the recording and says so — it runs nothing.
 
@@ -491,13 +526,18 @@ needs the caller to use the scheduler timeout/abandon path.
   harm; it does not undo it.
 - Agent-internal memory variables require framework adapters; the
   interception layer alone cannot see inside a process.
-- Dream variant generation is deterministic mutation, not a
-  built-in meta-optimizer LLM. Live dream/chaos run your command
+- Dream variant generation is deterministic mutation unless
+  you plug in your own meta-optimizer (LLM endpoint or local
+  command, your key, your cost); MATD ships no model. Live
+  dream/chaos run your command
   sequentially through the replay proxy: read-only replay misses
   can still go live (same rule as `matd run --replay`), so point
   them at agents whose read-only calls are safe to repeat.
-- TxSandbox has a real SQLite connection layer; Postgres/Redis
-  are statement-plan only (no bundled driver).
+- DB sandbox has real SQLite, Postgres (wire protocol:
+  simple queries, password/SCRAM auth, optional TLS) and
+  Redis (RESP, MULTI queue) connection layers, tested
+  against protocol mock servers in CI; prepared statements,
+  COPY, LISTEN/NOTIFY and Redis scripts are not supported.
 
 ## Roadmap
 
@@ -518,7 +558,7 @@ needs the caller to use the scheduler timeout/abandon path.
 ## Run
 
 ```sh
-cargo test            # 164 tests: core, capsule, MCP, proxy, red-team,
+cargo test            # 176 tests: core, capsule, MCP, proxy, red-team,
                       # scheduler, copy-on-write
 cargo run             # tiny demo: causal read pinning + replayed charge
 
@@ -571,15 +611,26 @@ React＋React Flow 分支時間軸介面、紅隊稽核全修、Python 框架
 評分，選最便宜的全過變體寫成 PR 草稿給人審核，永不自動合併。
 你的程式從 `$MATD_VARIANT_PROMPT_FILE` 讀變體提示，也可把結果寫到
 `$MATD_RESULT_FILE`（JSON）回報。`--offline` 只是對錄影評分、不跑
-任何東西，畫面會明說。變體產生是固定策略變化，沒有內建的
-meta-optimizer LLM（你的程式可以用自己的）。
+任何東西，畫面會明說。變體產生預設是固定策略變化，也可以接你
+自己的 meta-optimizer（MATD 不內建模型、沒有鑰匙）：設定
+`MATD_OPTIMIZER_URL`（OpenAI 相容的 chat completions 網址，
+本機 Ollama 也可以）＋`MATD_OPTIMIZER_MODEL`＋
+`MATD_OPTIMIZER_API_KEY`（你自己的鑰匙，只送到那個網址；
+http:// 只允許 localhost，避免鑰匙明文外送），或設定
+`MATD_OPTIMIZER_COMMAND="python my_optimizer.py"`（從 stdin 讀
+JSON、印出 JSON 陣列）。Optimizer 失敗或給太少，會用固定策略
+補齊，畫面會明說變體是哪來的。
 
 混沌（V3）也是真跑：`matd chaos session.matd --branches 20 -- python my_agents.py`
 每個分支真的執行你的 Agent，把故障注入第一個被攔截的請求，結果是
-量出來的；不給指令只印計畫、不宣稱結果。資料庫沙箱：
-`matd db-sandbox <db.sqlite>` 是真 SQLite 連線，寫入不提交、
-`.rewind` 真倒帶、只有 `.commit` 才永久生效；Postgres/Redis 只有
-語句計畫、沒有內建驅動。
+量出來的；不給指令只印計畫、不宣稱結果。資料庫沙箱是真連線：
+`matd db-sandbox <db.sqlite>`、`matd db-sandbox postgres://alice@主機:5432/資料庫`
+（密碼放 `PGPASSWORD` 環境變數）、`matd db-sandbox redis://主機:6379/0`
+（密碼放 `REDISCLI_AUTH`，`rediss://` 是 TLS）。SQLite/Postgres
+寫入不提交、`.rewind` 真倒帶、只有 `.commit` 才永久生效，Agent
+自己打 `COMMIT` 會被擋下；Postgres 支援 SCRAM 登入與 TLS。
+Redis 是把指令排進 `MULTI`，`.commit`（EXEC）前什麼都不執行、
+排隊中的讀取看不到排隊中的寫入，這是 Redis 本身的規則。
 
 ## Code signing
 

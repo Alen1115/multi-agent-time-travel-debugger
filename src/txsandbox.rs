@@ -72,6 +72,12 @@ impl TxSandbox {
         &self.statements
     }
 
+    /// Forget recorded writes past `len` (a statement that
+    /// failed on the server must not be replayed by rewind).
+    pub(crate) fn truncate_recorded(&mut self, len: usize) {
+        self.statements.truncate(len);
+    }
+
     /// Rewind to `step` recorded writes: roll everything back,
     /// begin again, replay statements `[0..step]`. The recorded
     /// list is truncated to `step`: statements from the
@@ -368,15 +374,20 @@ impl SqliteTxSandbox {
         self.run_plan(plan)
     }
 
-    /// Roll back everything; the database is untouched.
+    /// Roll back everything; the database is untouched. A
+    /// fresh sandbox transaction opens immediately, so later
+    /// agent writes stay uncommitted instead of autocommitting.
     pub fn discard(&mut self) -> Result<(), String> {
-        let plan = self.plan.discard();
+        let mut plan = self.plan.discard();
+        plan.extend(self.plan.begin());
         self.run_plan(plan)
     }
 
-    /// The only path that makes agent writes permanent.
+    /// The only path that makes agent writes permanent. A
+    /// fresh sandbox transaction opens immediately after.
     pub fn commit(&mut self) -> Result<(), String> {
-        let plan = self.plan.commit();
+        let mut plan = self.plan.commit();
+        plan.extend(self.plan.begin());
         self.run_plan(plan)
     }
 }

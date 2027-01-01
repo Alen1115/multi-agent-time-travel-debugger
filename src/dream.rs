@@ -7,9 +7,11 @@
 //! the lowest token cost. The output is a pull-request draft
 //! for a human to review — never an auto-merge.
 //!
-//! Honest scope: variant *generation* here is deterministic
-//! mutation of the recorded prompt (no meta-optimizer LLM is
-//! built in; the agent command itself may use one). With
+//! Variant *generation* is deterministic mutation of the
+//! recorded prompt by default, or the owner's own plugged-in
+//! meta-optimizer (LLM endpoint / local command) via
+//! [`crate::optimizer`] — MATD ships no model and no key.
+//! With
 //! `matd dream ... -- <command>` each variant is really run
 //! through the replay proxy and scored on the events that run
 //! produced. Without a command (`--offline`) variants are only

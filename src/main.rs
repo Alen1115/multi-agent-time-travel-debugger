@@ -1076,13 +1076,20 @@ fn run_profile(args: &[String]) {
 /// its outcome. Variants run sequentially so they cannot
 /// race each other in the workspace. `--offline` keeps the
 /// old recorded-branch scoring, labeled as not live.
+/// Variant generation uses the owner's plugged-in
+/// meta-optimizer when configured (MATD_OPTIMIZER_URL +
+/// MATD_OPTIMIZER_MODEL [+ MATD_OPTIMIZER_API_KEY], or
+/// MATD_OPTIMIZER_COMMAND; --optimizer-* flags override the
+/// environment), else deterministic fixed strategies; the
+/// printed note says which source produced the variants.
 fn run_dream(args: &[String]) {
-    const USAGE: &str = "matd dream <capsule> [--at <step>] [--variants 50] [--timeout 120] [--offline] [-- <command...>]";
+    const USAGE: &str = "matd dream <capsule> [--at <step>] [--variants 50] [--timeout 120] [--offline] [--optimizer-url <url> --optimizer-model <model> | --optimizer-command \"<cmd>\"] [-- <command...>]";
     let mut capsule: Option<PathBuf> = None;
     let mut at = 0usize;
     let mut variants = 50usize;
     let mut timeout_secs = 120u64;
     let mut offline = false;
+    let mut optimizer = matd::optimizer::OptimizerConfig::from_env();
     let mut command: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1102,6 +1109,22 @@ fn run_dream(args: &[String]) {
             "--offline" => {
                 offline = true;
                 i += 1;
+            }
+            "--optimizer-url" => {
+                optimizer.url = Some(flag_value(args, i, USAGE));
+                i += 2;
+            }
+            "--optimizer-model" => {
+                optimizer.model = Some(flag_value(args, i, USAGE));
+                i += 2;
+            }
+            "--optimizer-command" => {
+                let text = flag_value(args, i, USAGE);
+                optimizer.command = Some(matd::util::split_command(&text).unwrap_or_else(|e| {
+                    eprintln!("--optimizer-command: {e}");
+                    std::process::exit(2);
+                }));
+                i += 2;
             }
             "--" => {
                 command = args[i + 1..].to_vec();
@@ -1153,7 +1176,9 @@ fn run_dream(args: &[String]) {
         .get(at)
         .map(|event| event.payload.to_string())
         .unwrap_or_default();
-    let generated = matd::dream::generate_variants(&base_prompt, variants, 42);
+    let (generated, generation_note) =
+        matd::optimizer::generate_variants_pluggable(&base_prompt, variants, 42, &optimizer);
+    println!("{}", sanitize_terminal(&generation_note));
     if offline {
         let results: Vec<_> = generated
             .into_iter()
@@ -1545,27 +1570,42 @@ fn run_wrap(args: &[String]) {
     }
 }
 
-/// `matd otel [--port 4318] [--capsule <file>]`
-/// OpenTelemetry receiver: point OTEL_EXPORTER_OTLP_ENDPOINT
-/// at this port and any GenAI-instrumented framework streams
-/// spans into a MATD capsule. No framework adapters.
-/// `matd db-sandbox <db.sqlite>` — real SQLite transaction
-/// sandbox. Reads SQL lines from stdin; writes run inside one
-/// uncommitted transaction. Meta-commands: `.rewind <step>`,
-/// `.recorded`, `.commit`, `.discard`, `.quit`. EOF discards:
-/// nothing becomes permanent without an explicit `.commit`.
+/// `matd db-sandbox <db.sqlite | postgres://... | redis://...>`
+/// Real transaction sandbox over a live connection (SQLite
+/// file, Postgres wire protocol, Redis RESP). Reads commands
+/// from stdin; writes stay uncommitted/queued. Meta-commands:
+/// `.rewind <step>`, `.recorded`, `.commit`, `.discard`,
+/// `.quit`. EOF discards: nothing becomes permanent without
+/// an explicit `.commit`. Passwords may come from PGPASSWORD /
+/// REDISCLI_AUTH instead of the URL.
 fn run_db_sandbox(args: &[String]) {
+    const USAGE: &str = "matd db-sandbox <db.sqlite|postgres://user@host/db|redis://host:6379/0>";
     if args.len() != 1 {
-        usage_exit("matd db-sandbox <db.sqlite>");
+        usage_exit(USAGE);
     }
-    let mut sandbox = matd::txsandbox::SqliteTxSandbox::open(std::path::Path::new(&args[0]))
+    let target = &args[0];
+    if target.starts_with("postgres://") || target.starts_with("postgresql://") {
+        run_pg_sandbox(target);
+    } else if target.starts_with("redis://") || target.starts_with("rediss://") {
+        run_redis_sandbox(target);
+    } else if target.contains("://") {
+        eprintln!(
+            "unsupported db-sandbox target scheme; use a SQLite file, postgres:// or redis:// URL"
+        );
+        std::process::exit(2);
+    } else {
+        run_sqlite_sandbox(target);
+    }
+}
+
+fn run_sqlite_sandbox(path: &str) {
+    let mut sandbox = matd::txsandbox::SqliteTxSandbox::open(std::path::Path::new(path))
         .unwrap_or_else(|e| {
-            eprintln!("cannot open {}: {e}", args[0]);
+            eprintln!("cannot open {path}: {e}");
             std::process::exit(1);
         });
     eprintln!(
-        "MATD db-sandbox {}: writes are uncommitted. .rewind <step> / .recorded / .commit / .discard / .quit",
-        args[0]
+        "MATD db-sandbox {path}: writes are uncommitted. .rewind <step> / .recorded / .commit / .discard / .quit"
     );
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
@@ -1591,11 +1631,11 @@ fn run_db_sandbox(args: &[String]) {
                     }
                 }
                 Some("commit") => match sandbox.commit() {
-                    Ok(()) => println!("committed (writes are permanent)"),
+                    Ok(()) => println!("committed (writes are permanent; fresh sandbox open)"),
                     Err(e) => eprintln!("commit failed: {e}"),
                 },
                 Some("discard") => match sandbox.discard() {
-                    Ok(()) => println!("discarded (database untouched)"),
+                    Ok(()) => println!("discarded (database untouched; fresh sandbox open)"),
                     Err(e) => eprintln!("discard failed: {e}"),
                 },
                 _ => eprintln!("unknown meta-command; .rewind/.recorded/.commit/.discard/.quit"),
@@ -1629,6 +1669,171 @@ fn run_db_sandbox(args: &[String]) {
         }
     }
     // EOF without .commit: Drop rolls back.
+}
+
+fn run_pg_sandbox(url: &str) {
+    let config = matd::pgwire::parse_pg_url(url).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let mut sandbox = matd::pgwire::PgTxSandbox::connect(&config).unwrap_or_else(|e| {
+        eprintln!("cannot connect to Postgres: {e}");
+        std::process::exit(1);
+    });
+    eprintln!(
+        "MATD db-sandbox postgres://{}@{}/{}: writes are uncommitted. .rewind <step> / .recorded / .commit / .discard / .quit",
+        config.user, config.host, config.database
+    );
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(meta) = line.strip_prefix('.') {
+            let mut parts = meta.split_whitespace();
+            match parts.next() {
+                Some("quit") => break,
+                Some("recorded") => {
+                    for (index, statement) in sandbox.recorded().iter().enumerate() {
+                        println!("{index}: {}", sanitize_terminal(statement));
+                    }
+                }
+                Some("rewind") => {
+                    let step: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    match sandbox.rewind_to(step) {
+                        Ok(()) => println!("rewound to {step} recorded writes"),
+                        Err(e) => eprintln!("rewind failed: {e}"),
+                    }
+                }
+                Some("commit") => match sandbox.commit() {
+                    Ok(()) => println!("committed (writes are permanent; fresh sandbox open)"),
+                    Err(e) => eprintln!("commit failed: {e}"),
+                },
+                Some("discard") => match sandbox.discard() {
+                    Ok(()) => println!("discarded (database untouched; fresh sandbox open)"),
+                    Err(e) => eprintln!("discard failed: {e}"),
+                },
+                _ => eprintln!("unknown meta-command; .rewind/.recorded/.commit/.discard/.quit"),
+            }
+            continue;
+        }
+        let head = line
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(
+            head.as_str(),
+            "SELECT" | "EXPLAIN" | "SHOW" | "TABLE" | "VALUES"
+        ) {
+            match sandbox.query(&line) {
+                Ok(rows) => {
+                    for row in rows {
+                        println!("{}", sanitize_terminal(&row.join(" | ")));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    if sandbox.tx_aborted() {
+                        eprintln!("transaction aborted; .rewind to recover");
+                    }
+                }
+            }
+        } else {
+            match sandbox.execute(&line) {
+                Ok(Some(changed)) => println!("ok ({changed} rows changed, uncommitted)"),
+                Ok(None) => {
+                    eprintln!(
+                        "blocked: transaction control / multi-statement never reaches the database"
+                    )
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    if sandbox.tx_aborted() {
+                        eprintln!("transaction aborted; .rewind to recover");
+                    }
+                }
+            }
+        }
+    }
+    // EOF without .commit: Drop rolls back.
+}
+
+fn run_redis_sandbox(url: &str) {
+    let config = matd::rediswire::parse_redis_url(url).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let mut sandbox = matd::rediswire::RedisTxSandbox::connect(&config).unwrap_or_else(|e| {
+        eprintln!("cannot connect to Redis: {e}");
+        std::process::exit(1);
+    });
+    eprintln!(
+        "MATD db-sandbox redis://{}:{}/{}: commands queue in MULTI, nothing executes until .commit (EXEC). \
+         Queued reads cannot see queued writes. .rewind <step> / .recorded / .commit / .discard / .quit",
+        config.host, config.port, config.database
+    );
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(meta) = line.strip_prefix('.') {
+            let mut parts = meta.split_whitespace();
+            match parts.next() {
+                Some("quit") => break,
+                Some("recorded") => {
+                    for (index, command) in sandbox.recorded().iter().enumerate() {
+                        println!("{index}: {}", sanitize_terminal(&command.join(" ")));
+                    }
+                }
+                Some("rewind") => {
+                    let step: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    match sandbox.rewind_to(step) {
+                        Ok(()) => println!("rewound to {step} recorded commands (re-queued)"),
+                        Err(e) => eprintln!("rewind failed: {e}"),
+                    }
+                }
+                Some("commit") => match sandbox.commit() {
+                    Ok(replies) => {
+                        for reply in replies {
+                            println!("{}", sanitize_terminal(&reply.render()));
+                        }
+                        println!("committed (EXEC applied; fresh MULTI open)");
+                    }
+                    Err(e) => eprintln!("commit failed: {e}"),
+                },
+                Some("discard") => match sandbox.discard() {
+                    Ok(()) => println!("discarded (nothing executed; fresh MULTI open)"),
+                    Err(e) => eprintln!("discard failed: {e}"),
+                },
+                _ => eprintln!("unknown meta-command; .rewind/.recorded/.commit/.discard/.quit"),
+            }
+            continue;
+        }
+        let command = match matd::util::split_command(&line) {
+            Ok(command) => command,
+            Err(e) => {
+                eprintln!("error: {e}");
+                continue;
+            }
+        };
+        match sandbox.execute(&command) {
+            Ok(Some(reply)) => println!(
+                "{} (queued, not executed)",
+                sanitize_terminal(&reply.render())
+            ),
+            Ok(None) => {
+                eprintln!("blocked: transaction/admin/script commands never reach Redis")
+            }
+            Err(e) => eprintln!("error: {e} (transaction is dirty; .discard or .rewind)"),
+        }
+    }
+    // EOF without .commit: Drop DISCARDs.
 }
 
 /// `matd patch <old> <new> [workspace]`
@@ -1793,13 +1998,13 @@ fn print_help() {
          \x20 matd unbundle <bug.matd> [workspace]                 restore scene from one file\n\
          \x20 matd export-test <capsule> --format pytest|vitest [--out <file>]\n\
          \x20 matd profile <capsule>        cost/latency flamegraph + critical path\n\
-         \x20 matd dream <capsule> [--variants 50] -- <command...>  run variants live + PR draft (--offline scores only)\n\
+         \x20 matd dream <capsule> [--variants 50] -- <command...>  run variants live + PR draft (--offline scores only; optimizer via MATD_OPTIMIZER_*)\n\
          \x20 matd shield <action.json>     speculative preview: allow or freeze\n\
          \x20 matd export-dpo <failed.matd> <fixed.matd> [--fork-at <n>] [--out <file.jsonl>]\n\
          \x20 matd run [--capsule <file>] [--replay] -- <command...>  zero-code: wrap any agent program\n\
          \x20 matd otel [--port 4318] [--capsule <file>]  OpenTelemetry receiver\n\
          \x20 matd patch <old> <new> [workspace]  locate prompt + diff\n\
-         \x20 matd db-sandbox <db.sqlite>   SQL sandbox: uncommitted writes, .rewind/.commit/.discard\n\
+         \x20 matd db-sandbox <db.sqlite|postgres://...|redis://...>  DB sandbox: uncommitted writes, .rewind/.commit/.discard\n\
          \x20 matd snapshots [workspace]    list snapshots\n\
          \x20 matd restore <id> [workspace] rewind workspace to a snapshot\n\
          \x20 matd inspect <capsule>        print a capsule summary\n\
