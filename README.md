@@ -8,7 +8,7 @@ replayed without repeating irreversible side effects.
 
 ## Install (one line, no Rust, no Node)
 
-Windows (winget, once the package is approved):
+Windows (winget — package submitted, awaiting Microsoft approval; until then use the PowerShell line below):
 
 ```powershell
 winget install Alen1115.MATD
