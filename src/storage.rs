@@ -718,10 +718,7 @@ pub fn scan_attachment_for_secrets(bytes: &[u8]) -> Option<&'static str> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::util::hex_lower(&Sha256::digest(bytes))
 }
 
 fn status_name(status: ChannelStatus) -> &'static str {
@@ -1202,11 +1199,7 @@ pub fn load_capsule(path: &Path) -> io::Result<Session> {
             out.write_all(&buffer[..read])?;
         }
         out.flush()?;
-        let digest: String = hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let digest: String = crate::util::hex_lower(&hasher.finalize());
         if digest != header.sha256 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

@@ -389,7 +389,7 @@ pub fn semantic_hash(request: &EffectRequest) -> String {
     });
     let bytes = serde_json::to_vec(&canonical).expect("canonical JSON serializes");
     let digest = Sha256::digest(&bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    crate::util::hex_lower(&digest)
 }
 
 /// The record/replay proxy core.
@@ -420,10 +420,7 @@ fn exact_body_hash(request: &EffectRequest) -> String {
         }
     }
     let bytes = serde_json::to_vec(&body).unwrap_or_default();
-    Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::util::hex_lower(&Sha256::digest(&bytes))
 }
 
 impl EffectGateway {

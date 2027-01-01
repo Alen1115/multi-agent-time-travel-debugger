@@ -1,6 +1,24 @@
 # Changelog
 
-## 0.1.0 (unreleased, local prototype)
+## 0.2.0
+
+- Security hardening: per-run token auth on every local server
+  (proxy, timeline UI, OTel receiver), glued-name dangerous
+  classification (`chargecard`, `deleteuser`), MCP notification
+  handling, streaming capsule load with size caps, cross-host
+  replay binding, method-downgrade and header-injection fixes.
+- `matd resume` + progress memory, npm package `@alen1115/matd`,
+  winget submission, exe icon matching the brand mark.
+- 157 tests.
+
+## 0.1.1 - 0.1.9
+
+- Self-update (`matd update`), one-line installers, favicon and
+  duplicate-download fixes, several adversarial audit rounds
+  (secret-file snapshot exclusion, binary-attachment secret
+  scanning, shield bypasses, typo'd `--mode` hard error).
+
+## 0.1.0
 
 - Vector clocks, causal DAG, deterministic scheduler gate,
   shared-resource version pinning.

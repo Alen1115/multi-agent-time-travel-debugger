@@ -31,7 +31,7 @@ fn curl(url: &str) -> Result<Vec<u8>, String> {
     // Windows a planted curl.exe in the project folder would
     // otherwise run (and "verify" its own payload) when the
     // developer runs `matd update` there.
-    let curl = crate::fingerprint::resolve_program("curl", Some(std::path::Path::new(".")))
+    let curl = crate::util::resolve_program("curl", Some(std::path::Path::new(".")))
         .ok_or_else(|| "curl not available".to_string())?;
     let mut child = std::process::Command::new(curl)
         .args([
@@ -104,9 +104,7 @@ pub fn latest_tag() -> Result<String, String> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    crate::util::hex_lower(&Sha256::digest(bytes))
 }
 
 /// Pure check, unit-tested: does `bytes` match the checksum file

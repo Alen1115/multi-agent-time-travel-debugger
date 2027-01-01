@@ -351,12 +351,7 @@ fn auth_fingerprint(headers: &hudsucker::hyper::header::HeaderMap) -> Option<Str
         None
     } else {
         let digest = Sha256::digest(&material);
-        Some(
-            digest
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>(),
-        )
+        Some(crate::util::hex_lower(&digest))
     }
 }
 

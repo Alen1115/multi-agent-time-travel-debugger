@@ -6,7 +6,8 @@
 //! content-addressed workspace snapshots, and an honest coverage map
 //! of what was and was not observed.
 //!
-//! Built by Muse. Local prototype; not published.
+//! Built by Muse. Published at
+//! https://github.com/Alen1115/multi-agent-time-travel-debugger
 
 pub mod chaos;
 pub mod clock;
@@ -36,4 +37,5 @@ pub mod taint;
 pub mod token;
 pub mod txsandbox;
 pub mod update;
+pub mod util;
 pub mod vclock;

@@ -22,23 +22,6 @@ struct PendingSpan {
 /// Caller-controlled span fields end up in logs and the UI:
 /// strip control/format characters and cap length, exactly as
 /// agent identity headers are treated.
-fn clean_label(raw: &str, fallback: &str) -> String {
-    let clean: String = raw
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        })
-        .take(128)
-        .collect();
-    let clean = clean.trim().to_string();
-    if clean.is_empty() {
-        fallback.to_string()
-    } else {
-        clean
-    }
-}
-
 fn attribute_value(value: &Value) -> Value {
     if let Some(v) = value.get("stringValue") {
         return v.clone();
@@ -133,7 +116,7 @@ pub fn ingest_otlp(session: &mut Session, payload: &Value) -> usize {
                 .cloned()
                 .unwrap_or_default();
             for span in &spans {
-                let name = clean_label(
+                let name = crate::util::clean_label(
                     span.get("name").and_then(Value::as_str).unwrap_or("span"),
                     "span",
                 );
@@ -147,7 +130,7 @@ pub fn ingest_otlp(session: &mut Session, payload: &Value) -> usize {
                         }
                     }
                 }
-                let agent = clean_label(
+                let agent = crate::util::clean_label(
                     attributes
                         .get("gen_ai.agent.name")
                         .and_then(Value::as_str)

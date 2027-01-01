@@ -12,7 +12,7 @@ Muse 這邊的環境驗證不了。驗證前不要宣稱這些已確認可用。
      2027-01-01 再次通過 windows-gnu 目標編譯檢查（完整 binary 交叉編譯缺 mingw，單檔檢查通過）。
    - 需要在 ReFS/Dev Drive 磁碟區實測 clone_file 回傳
      Reflinked 且內容正確；NTFS 上應自動退回複製。
-3. ~~上傳 GitHub~~：2027-01-01 已公開，v0.1.2 已發布。
+3. ~~上傳 GitHub~~：2027-01-01 已公開，v0.2.0 已發布。
 4. **macOS clonefile**：無 Mac 可測，程式已實作待驗證。
 5. ~~真實 Agent 框架整合~~：2027-01-01 已用真 LangGraph
    （langchain-core 1.9.8）跑兩節點 StateGraph 實測通過，
@@ -21,11 +21,11 @@ Muse 這邊的環境驗證不了。驗證前不要宣稱這些已確認可用。
    （未裝 langgraph 時自動跳過）。
 6. **Windows 下載警告（SmartScreen）**：未簽章的 .exe 下載/執行時
    Windows 會警告「不明發行者」。零成本解法：專案公開後申請
-   SignPath Foundation 免費簽章已於 2027-01-01 申請、收到確認信，審核中；
+   SignPath Foundation 免費簽章已於 2027-01-01 申請並被婉拒
+   （公開信任訊號不足，非品質判斷）；能見度提升後可再申請；
    或累積下載信譽後警告自然消失。付費簽章憑證違反零成本原則，
    不採用。簽章前不要宣稱「無警告」。
 
-7. **winget 上架**：manifest 已備好在 packaging/winget/
-   （Alen1115.MATD 0.1.2，SHA256 已對 release 驗證）。
-   提交 PR 到 microsoft/winget-pkgs 需要主人自己的 GitHub
-   fork，步驟寫在 packaging/winget/README.md，尚未提交。
+7. **winget 上架**：已提交 PR microsoft/winget-pkgs#524344
+   （Alen1115.MATD 0.1.9），主人已簽 CLA，等待微軟審核。
+   通過前 `winget install Alen1115.MATD` 找不到套件是正常的。

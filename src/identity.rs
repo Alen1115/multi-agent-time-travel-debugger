@@ -38,7 +38,7 @@ pub fn infer_agent(header_name: Option<&str>, body: &Value, fallback: &str) -> S
         // opening and diverging after char 512 are different
         // lanes. Only the role hint reads the head.
         let digest = Sha256::digest(system.as_bytes());
-        let short: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+        let short: String = crate::util::hex_lower(&digest[..6]);
         let role = role_hint(&head);
         return match role {
             Some(role) => format!("Agent-{short} ({role})"),

@@ -16,7 +16,7 @@ pub fn generate_token() -> String {
     let mut bytes = [0u8; 24];
     if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
         if file.read_exact(&mut bytes).is_ok() {
-            return hex(&bytes);
+            return crate::util::hex_lower(&bytes);
         }
     }
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -40,7 +40,7 @@ pub fn generate_token() -> String {
     hasher.update(&nanos.to_le_bytes());
     hasher.update(&std::process::id().to_le_bytes());
     hasher.update(&counter.to_le_bytes());
-    hex(&hasher.finalize().as_bytes()[..24])
+    crate::util::hex_lower(&hasher.finalize().as_bytes()[..24])
 }
 
 /// Token from the environment override (tests, stable setups)
@@ -65,10 +65,6 @@ pub fn token_matches(presented: &str, expected: &str) -> bool {
         diff |= a ^ b;
     }
     diff == 0
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

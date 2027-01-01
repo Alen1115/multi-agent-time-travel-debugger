@@ -1,29 +1,20 @@
 # winget packaging (written by Muse)
 
-Manifests for `winget install Alen1115.MATD`, prepared but **not
-yet submitted**. Submission is a pull request to
-[microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs)
-and must be opened by the project owner (it needs a fork under
-the owner's GitHub account).
+Manifests for `winget install Alen1115.MATD`. Submitted as
+[microsoft/winget-pkgs PR #524344](https://github.com/microsoft/winget-pkgs/pull/524344)
+(version 0.1.9, CLA signed by the owner); awaiting Microsoft
+review. Until it merges, `winget install Alen1115.MATD` finds
+nothing — that is expected.
 
-## Submit (owner, one time)
-
-1. Fork `microsoft/winget-pkgs` on GitHub.
-2. Copy `manifests/a/Alen1115/MATD/0.1.6/` from this folder into
-   the same path in the fork.
-3. Optional local check on Windows:
-   `winget validate --manifest manifests\a\Alen1115\MATD\0.1.6`
-   and `winget install --manifest manifests\a\Alen1115\MATD\0.1.6`.
-4. Open a pull request to `microsoft/winget-pkgs` titled
-   `New package: Alen1115.MATD version 0.1.6`.
-5. The winget bot validates the installer URL and SHA256, then a
-   moderator reviews. After merge, anyone can run
-   `winget install Alen1115.MATD`.
+The folders here are the submitted history (`0.1.2`, `0.1.6`);
+the PR branch carries the current version. Do not submit these
+old folders again.
 
 ## New version later
 
-Copy the `0.1.6` folder to the new version, update
-`PackageVersion`, `InstallerUrl` and `InstallerSha256` (from the
-release `.sha256` asset), and open another PR. The portable
+Copy the latest version folder in the fork to the new version,
+update `PackageVersion`, `InstallerUrl` and `InstallerSha256`
+(from the release `.sha256` asset), and open another PR titled
+`New package: Alen1115.MATD version <x.y.z>`. The portable
 installer type means winget places the single `matd` command on
 PATH; `matd update` keeps working afterwards.
