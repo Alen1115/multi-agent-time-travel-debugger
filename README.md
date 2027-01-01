@@ -11,8 +11,8 @@ replayed without repeating irreversible side effects.
 npm (any OS with Node):
 
 ```sh
-npx matd help
-# or: npm install -g matd
+npx @alen1115/matd help
+# or: npm install -g @alen1115/matd
 ```
 
 Windows (winget — package submitted, awaiting Microsoft approval; until then use the PowerShell line below):
