@@ -2,7 +2,9 @@ use matd::dag::{Dag, SharedStore};
 use matd::effects::{EffectClass, EffectGateway, EffectRequest, EffectResponse, GatewayMode};
 use matd::mcp::McpRelay;
 use matd::snapshot::CasStore;
-use matd::storage::{load_capsule, save_capsule, session_to_json, Session};
+use matd::storage::{
+    load_capsule, save_capsule, save_capsule_with_options, session_to_json, SaveOptions, Session,
+};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -331,18 +333,29 @@ fn collect_matd_files(
     Ok(())
 }
 
-/// `matd bundle <capsule> --out <bug.matd> [workspace]`
+/// `matd bundle <capsule> --out <bug.matd> [workspace]
+///   [--allow-binary-secrets]`
 /// One shareable file: events, recordings, CAS objects,
 /// snapshot manifests and pins, zstd-compressed, secrets
-/// redacted. Drop it in Slack; the other side needs no API
-/// keys, no intranet database, no environment setup.
+/// redacted. Binary attachments (CAS objects) are
+/// decompressed and scanned; bundling is refused when a
+/// known secret pattern is inside, because rewriting those
+/// bytes would corrupt the CAS hash. `--allow-binary-secrets`
+/// is the explicit owner override after checking the hit is
+/// not a live secret. Drop it in Slack; the other side needs
+/// no API keys, no intranet database, no environment setup.
 fn run_bundle(args: &[String]) {
     let mut capsule: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut workspace = PathBuf::from(".");
+    let mut allow_binary_secrets = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--allow-binary-secrets" => {
+                allow_binary_secrets = true;
+                i += 1;
+            }
             "--out" => {
                 out_path = args.get(i + 1).map(PathBuf::from);
                 i += 2;
@@ -358,7 +371,9 @@ fn run_bundle(args: &[String]) {
         }
     }
     let (Some(capsule), Some(out_path)) = (capsule, out_path) else {
-        eprintln!("usage: matd bundle <capsule> --out <bug.matd> [workspace]");
+        eprintln!(
+            "usage: matd bundle <capsule> --out <bug.matd> [workspace] [--allow-binary-secrets]"
+        );
         std::process::exit(2);
     };
     let mut session = load_capsule(&capsule).unwrap_or_else(|e| {
@@ -373,7 +388,17 @@ fn run_bundle(args: &[String]) {
         }
     }
     let files = session.attachments.len();
-    match save_capsule(&session, &out_path, true) {
+    if allow_binary_secrets {
+        eprintln!("warning: --allow-binary-secrets set; binary attachments are bundled unscanned");
+    }
+    match save_capsule_with_options(
+        &session,
+        &out_path,
+        SaveOptions {
+            redact: true,
+            allow_binary_secrets,
+        },
+    ) {
         Ok(report) => println!(
             "bundled {} scene files into {} ({} bytes, {} redactions)",
             files,
@@ -1116,7 +1141,7 @@ fn print_help() {
          \x20 matd pins                     list pins\n\
          \x20 matd assert <capsule>         check pins against a re-run branch\n\
          \x20 matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]\n\
-         \x20 matd bundle <capsule> --out <bug.matd> [workspace]  pack whole scene into one file\n\
+         \x20 matd bundle <capsule> --out <bug.matd> [workspace]  pack whole scene (refuses binary secrets)\n\
          \x20 matd unbundle <bug.matd> [workspace]                 restore scene from one file\n\
          \x20 matd export-test <capsule> --format pytest|vitest [--out <file>]\n\
          \x20 matd profile <capsule>        cost/latency flamegraph + critical path\n\

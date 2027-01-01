@@ -259,10 +259,12 @@ pub fn scrub_text(text: &str) -> (String, usize) {
 
 /// Scrub a text attachment (manifests, pins, frozen-env and
 /// fingerprint JSON, notes) before it enters a shareable
-/// capsule. Binary attachments (zstd CAS objects) are not
-/// valid UTF-8 and pass through untouched — scrubbing them
-/// would corrupt the object; secret files are already kept
-/// out of snapshots, so objects should not carry keys.
+/// capsule. Binary attachments are returned untouched here:
+/// rewriting bytes inside a zstd CAS object would break its
+/// content hash and silently corrupt restore. Instead,
+/// `save_capsule` scans binary attachments (decompressing
+/// zstd CAS objects) and refuses to save when a known secret
+/// pattern is found — fail-closed, never silent corruption.
 /// Returns (bytes, redactions).
 pub fn scrub_attachment(bytes: &[u8]) -> (Vec<u8>, usize) {
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -285,6 +287,276 @@ pub fn scrub_attachment(bytes: &[u8]) -> (Vec<u8>, usize) {
     } else {
         (bytes.to_vec(), 0)
     }
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() || from > haystack.len() - needle.len() {
+        return None;
+    }
+    let last = haystack.len() - needle.len();
+    let mut i = from;
+    while i <= last {
+        // Skip to the next candidate first byte.
+        i += haystack[i..=last].iter().position(|&b| b == needle[0])?;
+        if &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A secret prefix only counts at a token boundary, so ordinary
+/// words that merely contain the letters (e.g. "task-force"
+/// contains "sk-") do not trip the scanner.
+fn at_boundary(bytes: &[u8], index: usize) -> bool {
+    index == 0 || !is_token_byte(bytes[index - 1])
+}
+
+fn token_run(bytes: &[u8], start: usize) -> usize {
+    bytes[start..]
+        .iter()
+        .take_while(|&&b| is_token_byte(b))
+        .count()
+}
+
+/// Scan raw bytes for known secret/PII patterns. Returns a
+/// human-readable kind label (never the secret itself) for the
+/// first hit. Used on binary attachments and on decompressed
+/// CAS object contents, where text scrubbing cannot rewrite
+/// bytes without corrupting the object.
+pub fn scan_binary_for_secrets(bytes: &[u8]) -> Option<&'static str> {
+    // PEM private keys.
+    let mut from = 0;
+    while let Some(i) = find_subslice(bytes, b"-----BEGIN ", from) {
+        let window_end = (i + 80).min(bytes.len());
+        if find_subslice(&bytes[i..window_end], b"PRIVATE KEY-----", 0).is_some() {
+            return Some("PEM private key");
+        }
+        from = i + 1;
+    }
+    // Known API-key prefixes followed by a plausible token.
+    const PREFIXES: &[(&[u8], usize, &str)] = &[
+        (b"sk-proj-", 10, "OpenAI-style API key (sk-proj-)"),
+        (b"sk-ant-", 10, "Anthropic-style API key (sk-ant-)"),
+        (b"sk-", 16, "API key (sk-)"),
+        (b"ghp_", 10, "GitHub token (ghp_)"),
+        (b"gho_", 10, "GitHub token (gho_)"),
+        (b"ghu_", 10, "GitHub token (ghu_)"),
+        (b"ghs_", 10, "GitHub token (ghs_)"),
+        (b"ghr_", 10, "GitHub token (ghr_)"),
+        (b"github_pat_", 20, "GitHub token (github_pat_)"),
+        (b"glpat-", 10, "GitLab token (glpat-)"),
+        (b"xoxb-", 10, "Slack token (xoxb-)"),
+        (b"xoxp-", 10, "Slack token (xoxp-)"),
+        (b"xoxa-", 10, "Slack token (xoxa-)"),
+        (b"xoxr-", 10, "Slack token (xoxr-)"),
+        (b"xoxs-", 10, "Slack token (xoxs-)"),
+        (b"AIza", 20, "Google API key (AIza)"),
+    ];
+    for (prefix, min_token, kind) in PREFIXES {
+        let mut from = 0;
+        while let Some(i) = find_subslice(bytes, prefix, from) {
+            if at_boundary(bytes, i) && token_run(bytes, i + prefix.len()) >= *min_token {
+                return Some(kind);
+            }
+            from = i + 1;
+        }
+    }
+    // AWS access key ids: AKIA/ASIA + 16 uppercase/digits.
+    for prefix in [b"AKIA".as_slice(), b"ASIA".as_slice()] {
+        let mut from = 0;
+        while let Some(i) = find_subslice(bytes, prefix, from) {
+            let rest = &bytes[i + 4..];
+            if at_boundary(bytes, i)
+                && rest.len() >= 16
+                && rest[..16]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return Some("AWS access key id (AKIA/ASIA)");
+            }
+            from = i + 1;
+        }
+    }
+    // JWTs: eyJ<header>.<payload>.<signature>, base64url segments.
+    let mut from = 0;
+    while let Some(i) = find_subslice(bytes, b"eyJ", from) {
+        if at_boundary(bytes, i) {
+            let mut end = i;
+            while end < bytes.len()
+                && end - i < 8192
+                && (is_token_byte(bytes[end]) || bytes[end] == b'.')
+            {
+                end += 1;
+            }
+            let mut token = &bytes[i..end];
+            while token.last() == Some(&b'.') {
+                token = &token[..token.len() - 1];
+            }
+            let segments: Vec<&[u8]> = token.split(|&b| b == b'.').collect();
+            if segments.len() == 3 && segments.iter().all(|s| s.len() >= 4) && token.len() >= 20 {
+                return Some("JWT");
+            }
+        }
+        from = i + 1;
+    }
+    // Email addresses.
+    let mut from = 0;
+    while let Some(at) = find_subslice(bytes, b"@", from) {
+        let mut start = at;
+        while start > 0
+            && (is_token_byte(bytes[start - 1])
+                || bytes[start - 1] == b'.'
+                || bytes[start - 1] == b'%')
+        {
+            start -= 1;
+        }
+        let mut end = at + 1;
+        while end < bytes.len() && (is_token_byte(bytes[end]) || bytes[end] == b'.') {
+            end += 1;
+        }
+        let local = &bytes[start..at];
+        let domain = &bytes[at + 1..end];
+        let domain = match domain.iter().rposition(|&b| b != b'.') {
+            Some(last) => &domain[..=last],
+            None => domain,
+        };
+        if !local.is_empty()
+            && local.len() <= 64
+            && domain.len() >= 4
+            && domain.contains(&b'.')
+            && !domain.starts_with(b".")
+            && domain
+                .rsplit(|&b| b == b'.')
+                .next()
+                .is_some_and(|tld| tld.len() >= 2 && tld.iter().all(|b| b.is_ascii_alphabetic()))
+        {
+            return Some("email address");
+        }
+        from = at + 1;
+    }
+    // Credit-card numbers (13-19 digits, optional space/dash
+    // grouping), Luhn-checked so ordinary long numbers pass.
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let mut j = i;
+            let mut digits = String::new();
+            while j < bytes.len() {
+                if bytes[j].is_ascii_digit() {
+                    digits.push(bytes[j] as char);
+                    j += 1;
+                } else if (bytes[j] == b' ' || bytes[j] == b'-')
+                    && j + 1 < bytes.len()
+                    && bytes[j + 1].is_ascii_digit()
+                    && !digits.is_empty()
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if (13..=19).contains(&digits.len())
+                && luhn_ok(&digits)
+                && (j >= bytes.len() || !bytes[j].is_ascii_alphanumeric())
+            {
+                return Some("credit card number");
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+const ZSTD_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
+/// Overlap kept between decompression chunks so a secret that
+/// straddles a chunk boundary is still seen whole.
+const SCAN_OVERLAP: usize = 8192;
+/// Refuse (fail-closed) rather than scan unbounded output from
+/// a crafted zstd stream.
+const MAX_DECOMPRESSED_SCAN: u64 = 2 * 1024 * 1024 * 1024;
+
+fn scan_zstd_stream(bytes: &[u8], depth: usize) -> Option<&'static str> {
+    let mut decoder = match zstd::stream::read::Decoder::new(bytes) {
+        Ok(d) => d,
+        Err(_) => return Some("unreadable zstd attachment (cannot scan)"),
+    };
+    let mut tail: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    let mut first = true;
+    loop {
+        match decoder.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                if total > MAX_DECOMPRESSED_SCAN {
+                    return Some("oversized decompressed attachment (cannot fully scan)");
+                }
+                // A CAS object wrapping another zstd file: scan
+                // the inner stream too (bounded depth and
+                // buffer; oversized nested streams fail closed
+                // instead of being buffered into memory).
+                if first && depth < 3 && chunk[..n].starts_with(ZSTD_MAGIC) {
+                    const MAX_NESTED_BUFFER: u64 = 256 * 1024 * 1024;
+                    let mut inner = chunk[..n].to_vec();
+                    let mut rest = Vec::new();
+                    if decoder
+                        .by_ref()
+                        .take(MAX_NESTED_BUFFER + 1)
+                        .read_to_end(&mut rest)
+                        .is_err()
+                    {
+                        return Some("unreadable zstd attachment (cannot scan)");
+                    }
+                    if inner.len() as u64 + rest.len() as u64 > MAX_NESTED_BUFFER {
+                        return Some("oversized nested zstd attachment (cannot fully scan)");
+                    }
+                    inner.extend_from_slice(&rest);
+                    if let Some(kind) = scan_attachment_for_secrets_depth(&inner, depth + 1) {
+                        return Some(kind);
+                    }
+                    return scan_binary_for_secrets(&inner);
+                }
+                first = false;
+                let mut window = std::mem::take(&mut tail);
+                window.extend_from_slice(&chunk[..n]);
+                if let Some(kind) = scan_binary_for_secrets(&window) {
+                    return Some(kind);
+                }
+                let keep = SCAN_OVERLAP.min(window.len());
+                tail = window[window.len() - keep..].to_vec();
+            }
+            Err(_) => return Some("unreadable zstd attachment (cannot scan)"),
+        }
+    }
+    None
+}
+
+fn scan_attachment_for_secrets_depth(bytes: &[u8], depth: usize) -> Option<&'static str> {
+    if bytes.starts_with(ZSTD_MAGIC) {
+        // Compressed bytes hide plaintext patterns; the
+        // decompressed scan is the one that matters. (A raw
+        // scan of compressed data only adds false positives.)
+        scan_zstd_stream(bytes, depth)
+    } else {
+        scan_binary_for_secrets(bytes)
+    }
+}
+
+/// Scan one binary attachment for secrets. zstd attachments
+/// (CAS objects) are decompressed and scanned in a streaming
+/// fashion; other binary data is scanned as-is. Returns the
+/// kind of the first hit, never the secret value.
+pub fn scan_attachment_for_secrets(bytes: &[u8]) -> Option<&'static str> {
+    scan_attachment_for_secrets_depth(bytes, 0)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -350,12 +622,53 @@ fn cleanup_db(path: &Path) {
     let _ = fs::remove_file(path.with_extension("db-shm"));
 }
 
+/// Options for `save_capsule_with_options`.
+#[derive(Clone, Copy, Debug)]
+pub struct SaveOptions {
+    /// Redact secrets from events/recordings/text attachments
+    /// and scan binary attachments. Only disable for a capsule
+    /// that never leaves the owner's machine.
+    pub redact: bool,
+    /// Explicit override: save even when a binary attachment
+    /// (or a decompressed CAS object inside it) contains a
+    /// known secret pattern. Binary bytes are never rewritten
+    /// — that would corrupt CAS content hashes — so the safe
+    /// default is to refuse the save; this flag is the owner
+    /// saying "I checked, share it anyway".
+    pub allow_binary_secrets: bool,
+}
+
+impl Default for SaveOptions {
+    fn default() -> Self {
+        SaveOptions {
+            redact: true,
+            allow_binary_secrets: false,
+        }
+    }
+}
+
 /// Save a session as a single portable `.matd` capsule:
 /// SQLite (WAL while writing, checkpointed before export) compressed
 /// with zstd, with an integrity header. Secrets are redacted by
 /// default; pass `redact = false` only for a capsule that never
 /// leaves the owner's machine.
 pub fn save_capsule(session: &Session, path: &Path, redact: bool) -> io::Result<SaveReport> {
+    save_capsule_with_options(
+        session,
+        path,
+        SaveOptions {
+            redact,
+            allow_binary_secrets: false,
+        },
+    )
+}
+
+pub fn save_capsule_with_options(
+    session: &Session,
+    path: &Path,
+    options: SaveOptions,
+) -> io::Result<SaveReport> {
+    let redact = options.redact;
     let mut events: Vec<Event> = session.dag.events().to_vec();
     let mut recordings: BTreeMap<String, EffectResponse> = session.gateway.recordings().clone();
     let mut redactions = 0;
@@ -376,6 +689,54 @@ pub fn save_capsule(session: &Session, path: &Path, redact: bool) -> io::Result<
                 }
             }
         }
+    }
+
+    // Prepare attachments before touching disk: text is
+    // scrubbed; binary data is scanned (zstd CAS objects are
+    // decompressed for the scan) and the save is refused
+    // fail-closed when a known secret pattern is inside,
+    // because rewriting those bytes would corrupt the CAS
+    // content hash. The error names the attachment and the
+    // pattern kind, never the secret value.
+    let mut prepared_attachments: Vec<(&String, Vec<u8>)> =
+        Vec::with_capacity(session.attachments.len());
+    for (name, bytes) in &session.attachments {
+        if !redact {
+            prepared_attachments.push((name, bytes.clone()));
+            continue;
+        }
+        let refuse = |kind: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to save: attachment {name:?} contains a {kind}; \
+                     attachments are never rewritten byte-wise (that would corrupt CAS \
+                     hashes), so remove/rotate the secret and re-snapshot, or pass \
+                     --allow-binary-secrets to bundle anyway (only if you checked it \
+                     is not a live secret)"
+                ),
+            )
+        };
+        if std::str::from_utf8(bytes).is_ok() {
+            let (scrubbed, hits) = scrub_attachment(bytes);
+            redactions += hits;
+            // Text scrubbing cannot safely rewrite everything
+            // (e.g. a PEM private key block); if a known pattern
+            // survives scrubbing, fail closed like binary data.
+            if !options.allow_binary_secrets {
+                if let Some(kind) = scan_binary_for_secrets(&scrubbed) {
+                    return Err(refuse(kind));
+                }
+            }
+            prepared_attachments.push((name, scrubbed));
+            continue;
+        }
+        if !options.allow_binary_secrets {
+            if let Some(kind) = scan_attachment_for_secrets(bytes) {
+                return Err(refuse(kind));
+            }
+        }
+        prepared_attachments.push((name, bytes.clone()));
     }
 
     let db_path = create_temp_db("save")?;
@@ -435,13 +796,7 @@ pub fn save_capsule(session: &Session, path: &Path, redact: bool) -> io::Result<
             )
             .map_err(io::Error::other)?;
         }
-        for (name, bytes) in &session.attachments {
-            let (bytes, hits) = if redact {
-                scrub_attachment(bytes)
-            } else {
-                (bytes.clone(), 0)
-            };
-            redactions += hits;
+        for (name, bytes) in &prepared_attachments {
             conn.execute(
                 "INSERT INTO attachments (name, bytes) VALUES (?1, ?2)",
                 params![name, bytes],
