@@ -448,7 +448,7 @@ needs the caller to use the scheduler timeout/abandon path.
 ## Run
 
 ```sh
-cargo test            # 63 tests: core, capsule, MCP, proxy, red-team,
+cargo test            # 145 tests: core, capsule, MCP, proxy, red-team,
                       # scheduler, copy-on-write
 cargo run             # tiny demo: causal read pinning + replayed charge
 
@@ -479,7 +479,7 @@ cargo run -- import-events events.jsonl --capsule session.matd
 
 # 多 Agent 時光機除錯器
 
-> 本機原型，尚未公開。由 Muse 撰寫。
+> 已公開於 GitHub，最新版 v0.1.6。由 Muse 撰寫。安裝：PowerShell 貼一行（見上方 Install），重開終端機後打 matd help；更新打 matd update。
 
 不是記錄對話的日誌工具，而是站在 Agent 與外部世界之間的攔截接管層：
 多 Agent 執行出錯時，可以倒帶、分支、重演，而且不會重複觸發
