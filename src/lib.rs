@@ -25,6 +25,7 @@ pub mod otel;
 pub mod patch;
 pub mod pins;
 pub mod profiler;
+pub mod progress;
 pub mod proxy;
 pub mod ring;
 pub mod scheduler;

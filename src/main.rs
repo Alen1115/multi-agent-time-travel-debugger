@@ -46,6 +46,7 @@ fn main() {
         Some("shield") => run_shield(&args[2..]),
         Some("export-dpo") => run_export_dpo(&args[2..]),
         Some("run") => run_wrap(&args[2..]),
+        Some("resume") => run_resume(),
         Some("otel") => run_otel(&args[2..]),
         Some("patch") => run_patch(&args[2..]),
         Some("restore") => run_restore(&args[2..]),
@@ -139,7 +140,30 @@ fn read_line_capped<R: BufRead>(reader: &mut R, cap: u64) -> Option<String> {
 /// AI agents (proxy / mcp-relay), then open the recorded capsule
 /// in the timeline UI. No arguments prints help and waits, so a
 /// double-clicked .exe does not flash and vanish.
+fn run_resume() {
+    let progress = matd::progress::load();
+    match progress.last_capsule {
+        Some(capsule) if std::path::Path::new(&capsule).exists() => {
+            println!("Resuming last recording: {capsule}");
+            run_ui(&["--capsule".to_string(), capsule]);
+        }
+        _ => {
+            println!("No previous recording yet. Record one first:");
+            println!("  matd run -- python my_agents.py");
+        }
+    }
+}
+
 fn run_default() {
+    let progress = matd::progress::load();
+    if let Some(capsule) = &progress.last_capsule {
+        println!("Last time: {capsule}");
+        if let Some(cmd) = &progress.last_command {
+            println!("Last command: {cmd}");
+        }
+        println!("Resume: matd resume  (or matd ui to view it)");
+        println!();
+    }
     print_help();
     println!("\nConnect your AI agent:");
     println!("  matd proxy --mode record --capsule session.matd --port 8080");
@@ -1102,6 +1126,11 @@ fn run_wrap(args: &[String]) {
                     ),
                     Err(e) => eprintln!("failed to save capsule: {e}"),
                 }
+                matd::progress::remember(
+                    Some(&capsule.to_string_lossy()),
+                    Some(&command.join(" ")),
+                    None,
+                );
             }
             #[cfg(unix)]
             if status.code().is_none() {
@@ -1501,6 +1530,7 @@ fn print_help() {
          \x20 matd inspect <capsule>        print a capsule summary\n\
          \x20 matd ui --capsule <file> [--port 1421] [--dist ui/dist]\n\
          \x20 matd demo-capsule <file>      write a sample capsule\n\
+         \x20 matd resume                   view your last recording (remembered progress)\n\
          \x20 matd update                   download and install the latest version
          \x20 matd version                  print version
          \x20 matd help                     this text"
@@ -2134,6 +2164,15 @@ fn run_ui(args: &[String]) {
             }
             _ => usage_exit(USAGE),
         }
+    }
+    let capsule = capsule.or_else(|| {
+        matd::progress::load()
+            .last_capsule
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+    });
+    if let Some(path) = &capsule {
+        matd::progress::remember(Some(&path.to_string_lossy()), None, None);
     }
     let session_json = match &capsule {
         Some(path) => {

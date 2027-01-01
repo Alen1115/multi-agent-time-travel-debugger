@@ -62,6 +62,17 @@ capsule is an open format (documented SQLite + zstd, Apache-2.0
 tooling), meant to become what `.git` and `.har` are: a
 standard no company controls.
 
+## It remembers your progress
+
+MATD remembers your last recording and command (in
+`~/.matd/progress.json`, local only). Next time:
+
+```sh
+matd resume        # reopen your last recording's timeline
+matd ui            # no --capsule needed; uses the last one
+matd               # shows "Last time: ..." at the top
+```
+
 ## Zero-code integration (start here)
 
 ```sh
@@ -448,7 +459,7 @@ needs the caller to use the scheduler timeout/abandon path.
 ## Run
 
 ```sh
-cargo test            # 145 tests: core, capsule, MCP, proxy, red-team,
+cargo test            # 146 tests: core, capsule, MCP, proxy, red-team,
                       # scheduler, copy-on-write
 cargo run             # tiny demo: causal read pinning + replayed charge
 
