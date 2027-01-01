@@ -22,8 +22,34 @@ pub fn classify_http(method: &str, has_idempotency_key: bool) -> EffectClass {
 /// replay, so dangerous words in the target override the method.
 pub fn classify_http_target(method: &str, target: &str, has_idempotency_key: bool) -> EffectClass {
     const DANGEROUS_WORDS: &[&str] = &[
-        "charge", "pay", "transfer", "delete", "remove", "send", "create", "update", "deploy",
-        "publish", "execute", "refund", "withdraw", "purchase", "order",
+        "charge",
+        "pay",
+        "transfer",
+        "delete",
+        "remove",
+        "send",
+        "create",
+        "update",
+        "deploy",
+        "publish",
+        "execute",
+        "refund",
+        "withdraw",
+        "purchase",
+        "order",
+        "checkout",
+        "billing",
+        "payment",
+        "payments",
+        "subscribe",
+        "cancel",
+        "payout",
+        "wire",
+        "deposit",
+        "broadcast",
+        "approve",
+        "grant",
+        "revoke",
     ];
     // Match whole path/query segments, not substrings:
     // "payload.example.com" and "/payments-status" must not trip
@@ -46,7 +72,7 @@ pub fn classify_http_target(method: &str, target: &str, has_idempotency_key: boo
     }
 }
 
-async fn collect_body(body: Body) -> bytes::Bytes {
+async fn collect_body(body: Body) -> (bytes::Bytes, bool) {
     use hudsucker::hyper::body::Body as HyperBody;
     let mut body = Box::pin(body);
     let mut collected = bytes::BytesMut::new();
@@ -57,14 +83,17 @@ async fn collect_body(body: Body) -> bytes::Bytes {
                 if let Ok(data) = frame.into_data() {
                     collected.extend_from_slice(&data);
                     if collected.len() > 64 * 1024 * 1024 {
-                        break;
+                        // Truncated: caller must not forward a
+                        // partial body under the original
+                        // content-length (hang/corruption).
+                        return (collected.freeze(), true);
                     }
                 }
             }
             _ => break,
         }
     }
-    collected.freeze()
+    (collected.freeze(), false)
 }
 
 fn body_to_value(bytes: &[u8]) -> Value {
@@ -191,7 +220,22 @@ impl HttpHandler for ProxyHandler {
         req: Request<Body>,
     ) -> RequestOrResponse {
         let (mut parts, body) = req.into_parts();
-        let bytes = collect_body(body).await;
+        let (bytes, truncated) = collect_body(body).await;
+        if truncated {
+            let too_big = Response::builder()
+                .status(StatusCode::PAYLOAD_TOO_LARGE)
+                .header("x-matd-source", "body-too-large")
+                .body(Body::from(
+                    "MATD: request body exceeds 64MiB interception cap; not forwarded",
+                ))
+                .unwrap_or_else(|_| {
+                    Response::builder()
+                        .status(StatusCode::PAYLOAD_TOO_LARGE)
+                        .body(Body::empty())
+                        .unwrap()
+                });
+            return RequestOrResponse::Response(too_big);
+        }
         if parts.method.as_str() == "CONNECT" {
             // Tunnel setup for HTTPS, not an effect. The real request
             // arrives inside the tunnel and is intercepted there.
@@ -288,11 +332,12 @@ impl HttpHandler for ProxyHandler {
                     return RequestOrResponse::Response(replayed);
                 }
                 None if effect.class != EffectClass::ReadOnly => {
+                    // Never print the raw body: it may carry
+                    // API keys into terminal scrollback/logs.
                     eprintln!(
-                        "MATD breakpoint: {} {} body={} hash={}",
+                        "MATD breakpoint: {} {} hash={}",
                         effect.method,
                         effect.target,
-                        effect.body,
                         crate::effects::semantic_hash(&effect)
                     );
                     self.record_event(
@@ -397,7 +442,25 @@ impl HttpHandler for ProxyHandler {
 
     async fn handle_response(&mut self, _ctx: &HttpContext, res: Response<Body>) -> Response<Body> {
         let (parts, body) = res.into_parts();
-        let bytes = collect_body(body).await;
+        let (bytes, truncated) = collect_body(body).await;
+        if truncated {
+            // Do not hand the client a partial body under the
+            // original content-length, and do not record it as
+            // if it were the whole response.
+            let _ = self.pending.pop_front();
+            return Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .header("x-matd-source", "body-too-large")
+                .body(Body::from(
+                    "MATD: response body exceeds 64MiB interception cap",
+                ))
+                .unwrap_or_else(|_| {
+                    Response::builder()
+                        .status(StatusCode::BAD_GATEWAY)
+                        .body(Body::empty())
+                        .unwrap()
+                });
+        }
         if let Some(effect) = self.pending.pop_front() {
             if self.mode == GatewayMode::Record {
                 let headers = parts
@@ -464,7 +527,20 @@ pub fn load_or_create_ca(cert_path: &Path, key_path: &Path) -> std::io::Result<R
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(cert_path, &cert_pem)?;
-        std::fs::write(key_path, key_pair.serialize_pem())?;
+        {
+            // Create the key owner-only from the first byte;
+            // chmod after write leaves a readable window.
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            use std::io::Write as _;
+            let mut key_file = options.open(key_path)?;
+            key_file.write_all(key_pair.serialize_pem().as_bytes())?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

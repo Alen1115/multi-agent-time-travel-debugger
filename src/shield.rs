@@ -71,9 +71,27 @@ pub struct ShieldVerdict {
 fn amount_in(value: &Value) -> Option<f64> {
     match value {
         Value::Object(map) => {
-            for key in ["amount", "total", "value", "usd"] {
-                if let Some(amount) = map.get(key).and_then(|v| v.as_f64()) {
+            for key in ["amount", "total", "value", "usd", "price", "cost"] {
+                if let Some(amount) = map.get(key).and_then(|v| {
+                    v.as_f64().or_else(|| {
+                        // "2000" / "$2,000.00" as a string is
+                        // still a large transfer.
+                        v.as_str().and_then(|s| {
+                            s.trim()
+                                .trim_start_matches('$')
+                                .replace(',', "")
+                                .parse::<f64>()
+                                .ok()
+                        })
+                    })
+                }) {
                     return Some(amount);
+                }
+            }
+            // Stripe-style minor units: 200000 cents = $2000.
+            for key in ["amount_cents", "cents"] {
+                if let Some(cents) = map.get(key).and_then(|v| v.as_f64()) {
+                    return Some(cents / 100.0);
                 }
             }
             map.values().find_map(amount_in)
@@ -81,6 +99,34 @@ fn amount_in(value: &Value) -> Option<f64> {
         Value::Array(items) => items.iter().find_map(amount_in),
         _ => None,
     }
+}
+
+/// Normalize for pattern matching so "drop/**/table",
+/// "delete  from" and "DROP\nTABLE" cannot slip past a
+/// substring check that only knows single-space forms.
+fn normalize_text(text: &str) -> String {
+    let lowered = text.to_lowercase();
+    let mut cleaned = String::with_capacity(lowered.len());
+    let mut chars = lowered.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '/' && chars.peek() == Some(&'*') {
+            // SQL block comment -> single space.
+            chars.next();
+            let mut prev = '\0';
+            for c in chars.by_ref() {
+                if prev == '*' && c == '/' {
+                    break;
+                }
+                prev = c;
+            }
+            cleaned.push(' ');
+        } else if ch.is_whitespace() {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Speculative preview: evaluate the proposed action plus the
@@ -94,12 +140,12 @@ pub fn preview(
 ) -> ShieldVerdict {
     let mut tripped = Vec::new();
     let mut check = |action: &Value| {
-        let text = action.to_string().to_lowercase();
+        let text = normalize_text(&action.to_string());
         for line in red_lines {
             let pattern_hit = line
                 .patterns
                 .iter()
-                .any(|pattern| text.contains(&pattern.to_lowercase()));
+                .any(|pattern| text.contains(&normalize_text(pattern)));
             if !pattern_hit {
                 continue;
             }

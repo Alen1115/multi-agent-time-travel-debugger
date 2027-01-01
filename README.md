@@ -260,6 +260,8 @@ matd chaos session.matd --at 4 --branches 20 --seed 42
 matd bundle session.matd --out bug_report.matd
 matd unbundle bug_report.matd
 # one shareable file: events, packets, CAS snapshots, DB state, pins
+# Secret files (.env, *.pem, *.key, id_rsa, credentials*) are
+# never snapshotted or bundled, so a shared scene cannot leak keys.
 
 matd export-test session.matd --format pytest --out test_matd_regression.py
 matd export-test session.matd --format vitest --out matd.regression.test.ts

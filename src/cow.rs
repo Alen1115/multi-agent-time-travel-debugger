@@ -212,12 +212,29 @@ fn clone_tree_inner(
             .to_path_buf();
         let target = destination.join(&relative);
         if file_type.is_dir() {
-            // Never clone our own object store into a snapshot.
-            if entry.file_name() == ".matd" {
+            // Never clone our own object store, VCS internals or
+            // regenerable dependency trees into a snapshot.
+            if matches!(
+                entry.file_name().to_string_lossy().as_ref(),
+                ".matd"
+                    | ".git"
+                    | "node_modules"
+                    | "target"
+                    | ".venv"
+                    | "venv"
+                    | "dist"
+                    | "build"
+                    | "__pycache__"
+                    | ".next"
+                    | ".cache"
+            ) {
                 continue;
             }
             clone_tree_inner(root, &path, destination, stats)?;
         } else if file_type.is_file() {
+            if crate::snapshot::is_secret_file(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
             let bytes = fs::metadata(&path)?.len();
             stats.files += 1;
             stats.logical_bytes += bytes;

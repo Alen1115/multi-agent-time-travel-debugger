@@ -402,7 +402,10 @@ fn run_unbundle(args: &[String]) {
     let mut restored = 0;
     for (name, bytes) in &session.attachments {
         let path = PathBuf::from(name);
+        // A crafted bundle must only restore the .matd scene,
+        // never overwrite workspace source, .git, or scripts.
         if path.is_absolute()
+            || !name.starts_with(".matd/")
             || path
                 .components()
                 .any(|c| c == std::path::Component::ParentDir)
@@ -411,13 +414,25 @@ fn run_unbundle(args: &[String]) {
             continue;
         }
         let destination = workspace.join(&path);
+        // Refuse symlinked parents (e.g. .matd -> /home/user).
+        let mut cursor = workspace.clone();
+        let mut through_symlink = false;
+        for part in name.split('/') {
+            cursor.push(part);
+            if std::fs::symlink_metadata(&cursor)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                through_symlink = true;
+                break;
+            }
+        }
+        if through_symlink {
+            eprintln!("skipping attachment through symlink: {name}");
+            continue;
+        }
         if let Some(parent) = destination.parent() {
             let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(&destination) {
-            if meta.file_type().is_symlink() {
-                let _ = std::fs::remove_file(&destination);
-            }
         }
         match std::fs::write(&destination, bytes) {
             Ok(()) => restored += 1,
@@ -930,6 +945,17 @@ fn run_otel(args: &[String]) {
             }
             let text = String::from_utf8_lossy(&buffer).to_string();
             if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+                // Block DNS-rebinding reads and cross-site form
+                // POSTs (which cannot set application/json).
+                let lower_headers = headers.to_lowercase();
+                if !host_is_loopback(headers)
+                    || !lower_headers.contains("content-type: application/json")
+                {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                    return;
+                }
                 let decoded;
                 let body = if headers
                     .to_lowercase()
@@ -1614,6 +1640,21 @@ fn embedded_asset(relative: &str) -> Option<&'static [u8]> {
     }
 }
 
+/// Local servers bind 127.0.0.1, but a malicious website can
+/// still reach them via DNS rebinding if we trust any Host.
+/// Only loopback Host headers are served.
+fn host_is_loopback(headers: &str) -> bool {
+    headers.lines().any(|line| {
+        let lower = line.to_lowercase();
+        if let Some(value) = lower.strip_prefix("host:") {
+            let host = value.trim().split(':').next().unwrap_or("");
+            matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        } else {
+            false
+        }
+    })
+}
+
 fn run_ui(args: &[String]) {
     let mut capsule: Option<PathBuf> = None;
     let mut port: u16 = 1421;
@@ -1670,11 +1711,22 @@ fn run_ui(args: &[String]) {
             if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
                 return;
             }
+            let mut headers = String::new();
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                     break;
                 }
+                headers.push_str(&line);
+                if headers.len() > 64 * 1024 {
+                    return;
+                }
+            }
+            if !host_is_loopback(&headers) {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+                return;
             }
             let path = request_line
                 .split_whitespace()

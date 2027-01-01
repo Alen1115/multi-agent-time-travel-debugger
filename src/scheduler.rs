@@ -154,6 +154,9 @@ impl ReplayScheduler {
     pub fn abandon_current(&self) -> Option<EventId> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.order.get(state.cursor).copied()?;
+        // Mark abandoned as completed so existing/future waiters
+        // for it return false instead of blocking forever.
+        state.completed.insert(current);
         state.claimed = None;
         state.cursor += 1;
         self.turn_changed.notify_all();

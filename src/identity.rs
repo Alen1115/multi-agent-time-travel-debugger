@@ -12,7 +12,12 @@ use sha2::{Digest, Sha256};
 
 pub fn infer_agent(header_name: Option<&str>, body: &Value, fallback: &str) -> String {
     if let Some(name) = header_name.map(str::trim).filter(|name| !name.is_empty()) {
-        return name.to_string();
+        // Header is caller-controlled: cap length and strip
+        // control chars so it cannot inject into logs/UI.
+        let clean: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+        if !clean.trim().is_empty() {
+            return clean.trim().to_string();
+        }
     }
     if let Some(system) = system_prompt(body) {
         let head: String = system.chars().take(100).collect();
@@ -28,7 +33,13 @@ pub fn infer_agent(header_name: Option<&str>, body: &Value, fallback: &str) -> S
 }
 
 fn system_prompt(body: &Value) -> Option<String> {
-    let messages = body.get("messages")?.as_array()?;
+    // Anthropic-style bodies carry top-level "system" and may
+    // have no messages array at all; check both shapes.
+    let empty = Vec::new();
+    let messages = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty);
     for message in messages {
         if message.get("role").and_then(Value::as_str) == Some("system") {
             if let Some(content) = message.get("content").and_then(Value::as_str) {

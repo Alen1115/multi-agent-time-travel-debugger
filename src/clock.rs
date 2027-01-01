@@ -85,7 +85,9 @@ impl VectorClock {
     /// it cannot distinguish concurrency from causality, so it is never
     /// used to decide correctness.
     pub fn lamport_sum(&self) -> u64 {
-        self.counters.values().sum()
+        self.counters
+            .values()
+            .fold(0u64, |a, b| a.saturating_add(*b))
     }
 }
 

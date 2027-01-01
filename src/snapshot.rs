@@ -80,6 +80,26 @@ const DEFAULT_IGNORE: &[&str] = &[
     ".cache",
 ];
 
+/// Files that must never enter a snapshot/bundle: a snapshot is
+/// meant to be shareable as a bug scene, and CAS objects are
+/// only compressed, not encrypted. Restoring without them is
+/// the safe default; .matdignore cannot un-ignore these.
+pub fn is_secret_file(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+        || lower.starts_with("credentials")
+        || lower == ".npmrc"
+        || lower == ".pypirc"
+        || lower == "matd-ca-key.pem"
+}
+
 fn ignore_patterns(workspace: &Path) -> Vec<String> {
     let mut patterns: Vec<String> = DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect();
     if let Ok(text) = fs::read_to_string(workspace.join(".matdignore")) {
@@ -126,7 +146,7 @@ fn collect_inner(
         if file_type.is_dir() {
             dirs.push(path.clone());
             collect_inner(root, &path, ignore, out, dirs)?;
-        } else if file_type.is_file() {
+        } else if file_type.is_file() && !is_secret_file(&name) {
             out.push(path);
         }
         // Symlinks are not followed: following them could escape the
@@ -229,6 +249,21 @@ impl SnapshotStore {
             .snapshots
             .get(id as usize)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "snapshot not found"))?;
+        // Validate the whole manifest BEFORE deleting anything:
+        // a bad manifest must not destroy the workspace first
+        // and fail second.
+        for relative in manifest.files.keys() {
+            if relative
+                .split('/')
+                .any(|part| part == ".." || part.is_empty())
+                || Path::new(relative).is_absolute()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "snapshot path escapes workspace",
+                ));
+            }
+        }
         fs::create_dir_all(workspace)?;
         let mut existing = Vec::new();
         collect_files(workspace, &mut existing)?;
@@ -507,6 +542,43 @@ impl CasStore {
             return self.restore_cow(id);
         }
         let manifest = self.manifest(id)?;
+        // Validate everything before deleting anything.
+        for dir in &manifest.dirs {
+            if Path::new(dir).is_absolute()
+                || Path::new(dir)
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsafe dir in snapshot manifest: {dir}"),
+                ));
+            }
+        }
+        for (relative, hash) in &manifest.files {
+            if Path::new(relative).is_absolute()
+                || Path::new(relative)
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsafe path in snapshot manifest: {relative}"),
+                ));
+            }
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid object hash in manifest: {hash}"),
+                ));
+            }
+            if !self.objects_dir().join(hash).exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("object {hash} missing; workspace left untouched"),
+                ));
+            }
+        }
         // Remove files not in the manifest.
         let mut existing = Vec::new();
         collect_files(&self.workspace, &mut existing)?;
@@ -556,10 +628,20 @@ impl CasStore {
             if let Some(parent) = destination.parent() {
                 fs::create_dir_all(parent)?;
             }
-            // Never write through a planted symlink.
-            if let Ok(meta) = fs::symlink_metadata(&destination) {
-                if meta.file_type().is_symlink() {
-                    fs::remove_file(&destination)?;
+            // Never write through a planted symlink, including a
+            // symlinked parent directory (a -> /etc, a/passwd).
+            {
+                let mut cursor = self.workspace.clone();
+                for part in relative.split('/') {
+                    cursor.push(part);
+                    if let Ok(meta) = fs::symlink_metadata(&cursor) {
+                        if meta.file_type().is_symlink() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "snapshot restore would write through a symlink",
+                            ));
+                        }
+                    }
                 }
             }
             let compressed = fs::read(self.objects_dir().join(hash))?;

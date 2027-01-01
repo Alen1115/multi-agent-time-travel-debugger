@@ -10,10 +10,13 @@ use crate::pins::PinSet;
 use crate::storage::Session;
 
 pub fn export_pytest(session: &Session, pins: &PinSet, capsule: &str) -> String {
+    // Pin text comes from a capsule: a newline in it would
+    // break out of the comment and inject code into the
+    // generated test file. Flatten to one line.
     let pin_list = pins
         .pins
         .iter()
-        .map(|pin| format!("#   PIN {}", pin.describe()))
+        .map(|pin| format!("#   PIN {}", pin.describe().replace(['\n', '\r'], " ")))
         .collect::<Vec<_>>()
         .join("\n");
     format!(
@@ -28,7 +31,7 @@ import subprocess
 
 def load_events():
     out = subprocess.run(
-        ["matd", "inspect", {capsule:?}],
+        ["matd", "inspect", {capsule}],
         capture_output=True, text=True, check=True,
     )
     return out.stdout
@@ -40,7 +43,7 @@ def test_timeline_replays_and_pins_hold():
     # Full structured assertions run through matd assert, which
     # checks every pin in .matd/pins.json against this capsule.
     result = subprocess.run(
-        ["matd", "assert", {capsule:?}],
+        ["matd", "assert", {capsule}],
         capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr
@@ -48,7 +51,7 @@ def test_timeline_replays_and_pins_hold():
         events = session.dag.events().len(),
         recordings = session.gateway.recordings().len(),
         pins = pins.pins.len(),
-        capsule = capsule,
+        capsule = serde_json::to_string(capsule).unwrap_or_else(|_| "\"\"".to_string()),
         pin_list = pin_list,
     )
 }
@@ -79,6 +82,6 @@ describe("MATD timeline regression", () => {{
         events = session.dag.events().len(),
         recordings = session.gateway.recordings().len(),
         pins = pins.pins.len(),
-        capsule = capsule,
+        capsule = serde_json::to_string(capsule).unwrap_or_else(|_| "\"\"".to_string()),
     )
 }

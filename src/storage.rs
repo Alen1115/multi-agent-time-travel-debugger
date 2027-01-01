@@ -180,8 +180,49 @@ fn shannon_entropy(text: &str) -> f64 {
 
 /// Scrub secrets and PII embedded in free text. Returns the
 /// scrubbed text and how many replacements were made.
-pub fn scrub_text(text: &str) -> (String, usize) {
+/// Replace card numbers written with spaces/dashes between
+/// digit groups ("4111 1111 1111 1111"), which token-by-token
+/// scrubbing misses because each group alone looks harmless.
+fn scrub_spaced_cards(text: &str) -> (String, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
     let mut hits = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() && (i == 0 || !chars[i - 1].is_ascii_digit()) {
+            let mut j = i;
+            let mut digits = String::new();
+            while j < chars.len() {
+                if chars[j].is_ascii_digit() {
+                    digits.push(chars[j]);
+                    j += 1;
+                } else if (chars[j] == ' ' || chars[j] == '-')
+                    && j + 1 < chars.len()
+                    && chars[j + 1].is_ascii_digit()
+                    && !digits.is_empty()
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if (13..=19).contains(&digits.len()) && luhn_ok(&digits) {
+                out.push_str("[REDACTED]");
+                hits += 1;
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    (out, hits)
+}
+
+pub fn scrub_text(text: &str) -> (String, usize) {
+    let (text_owned, card_hits) = scrub_spaced_cards(text);
+    let text = &text_owned;
+    let mut hits = card_hits;
     let mut out = String::with_capacity(text.len());
     for token in text.split_inclusive(|c: char| c.is_whitespace()) {
         let core = token.trim();
@@ -393,9 +434,19 @@ pub fn save_capsule(session: &Session, path: &Path, redact: bool) -> io::Result<
 
     // Atomic publish: write a sibling temp file, fsync, rename.
     // A crash mid-save must not corrupt the previous capsule.
-    let temp_path = path.with_extension("matd.tmp");
+    // Unique temp name + create_new: a pre-planted symlink at a
+    // predictable .tmp path must not redirect the capsule write.
+    let temp_path = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        path.with_extension(format!("matd.tmp-{}-{unique}", std::process::id()))
+    };
     let capsule_bytes = {
-        let mut file = fs::File::create(&temp_path)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
         file.write_all(MAGIC)?;
         file.write_all(&(header_json.len() as u32).to_le_bytes())?;
         file.write_all(&header_json)?;
@@ -438,6 +489,12 @@ pub fn load_capsule(path: &Path) -> io::Result<Session> {
     }
     let header: CapsuleHeader = serde_json::from_slice(&rest[4..4 + header_len])
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if header.version != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported capsule version {}", header.version),
+        ));
+    }
     // Cap decompression so a crafted capsule cannot expand into a
     // memory-exhaustion bomb. 512 MiB is far beyond any real session.
     let mut db_bytes = Vec::new();

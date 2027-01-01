@@ -26,7 +26,21 @@ fn asset_name() -> Option<&'static str> {
 /// followed to the release CDN.
 fn curl(url: &str) -> Result<Vec<u8>, String> {
     let out = std::process::Command::new("curl")
-        .args(["-fsSL", "--max-time", "120", url])
+        .args([
+            "-fsSL",
+            "--max-time",
+            "120",
+            // HTTPS only, including redirects: an update binary
+            // must never arrive over plaintext.
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            // Bound memory: a real matd binary is ~10MB.
+            "--max-filesize",
+            "104857600",
+            url,
+        ])
         .output()
         .map_err(|e| format!("curl not available: {e}"))?;
     if !out.status.success() {
@@ -66,12 +80,32 @@ pub fn checksum_matches(bytes: &[u8], checksum_file: &str) -> bool {
 /// Numeric semver compare so update never downgrades
 /// (e.g. running a dev build newer than the latest release).
 pub fn is_newer(candidate: &str, current: &str) -> bool {
-    let parse = |s: &str| -> Vec<u64> {
-        s.split(['.', '-'])
-            .map(|p| p.parse().unwrap_or(0))
-            .collect()
+    // A prerelease (0.1.3-beta) is not newer than its release
+    // line for update purposes; never auto-install one.
+    if candidate.contains('-') {
+        return false;
+    }
+    let parse = |s: &str| -> Vec<u64> { s.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+    let (mut a, mut b) = (parse(candidate), parse(current));
+    // 1.0 and 1.0.0 are the same version.
+    let len = a.len().max(b.len());
+    a.resize(len, 0);
+    b.resize(len, 0);
+    a > b
+}
+
+/// Release tags we will put in a download URL: exactly vX.Y.Z.
+/// Anything else from the API is refused, so a compromised or
+/// malformed tag cannot steer the URL elsewhere.
+pub fn valid_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('v') else {
+        return false;
     };
-    parse(candidate) > parse(current)
+    let parts: Vec<&str> = rest.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub fn run_update() {
@@ -93,6 +127,10 @@ pub fn run_update() {
             std::process::exit(1);
         }
     };
+    if !valid_tag(&tag) {
+        eprintln!("matd update: refusing unexpected release tag {tag:?}");
+        std::process::exit(1);
+    }
     let latest = tag.trim_start_matches('v');
     if !is_newer(latest, VERSION) {
         println!("matd {VERSION} is already the latest version.");
@@ -111,14 +149,21 @@ pub fn run_update() {
             std::process::exit(1);
         }
     };
-    // Verify against the published checksum when present.
-    if let Ok(sum) = curl(&format!("{base}/{asset}.sha256")) {
-        let sum = String::from_utf8_lossy(&sum);
-        if !checksum_matches(&binary, &sum) {
-            eprintln!("matd update: checksum mismatch, keeping current version.");
+    // Fail closed: no checksum, no install. Proceeding
+    // unverified would make the checksum decorative.
+    match curl(&format!("{base}/{asset}.sha256")) {
+        Ok(sum) => {
+            let sum = String::from_utf8_lossy(&sum);
+            if !checksum_matches(&binary, &sum) {
+                eprintln!("matd update: checksum mismatch, keeping current version.");
+                std::process::exit(1);
+            }
+            println!("Checksum verified.");
+        }
+        Err(e) => {
+            eprintln!("matd update: cannot fetch checksum ({e}), keeping current version.");
             std::process::exit(1);
         }
-        println!("Checksum verified.");
     }
     let exe: PathBuf = match std::env::current_exe() {
         Ok(p) => p,
@@ -130,7 +175,13 @@ pub fn run_update() {
     let tmp = exe.with_extension("new");
     let old = exe.with_extension("old");
     let write_tmp = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
+        // create_new after removing any stale file: never write
+        // through a pre-planted symlink at the temp path.
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         f.write_all(&binary)?;
         f.sync_all()?;
         #[cfg(unix)]
@@ -175,6 +226,12 @@ mod tests {
         assert!(is_newer("0.2.0", "0.1.9"));
         assert!(!is_newer("0.1.1", "0.1.2"));
         assert!(!is_newer("0.1.2", "0.1.2"));
+        assert!(!is_newer("0.1.3-beta", "0.1.2"));
+        assert!(!is_newer("1.0.0", "1.0"));
+        assert!(valid_tag("v0.1.2"));
+        assert!(!valid_tag("v0.1.2/../../evil"));
+        assert!(!valid_tag("0.1.2"));
+        assert!(!valid_tag("v0.1"));
     }
 
     #[test]

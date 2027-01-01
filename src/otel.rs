@@ -105,14 +105,18 @@ pub fn decode_chunked(body: &str) -> Option<String> {
     let mut rest = body;
     loop {
         let (size_line, after) = rest.split_once("\r\n")?;
-        let size = usize::from_str_radix(size_line.trim(), 16).ok()?;
+        // Chunk extensions ("a;foo=bar") are legal HTTP.
+        let size_text = size_line.trim().split(';').next()?.trim();
+        let size = usize::from_str_radix(size_text, 16).ok()?;
         if size == 0 {
             return Some(out);
         }
         if after.len() < size {
             return None;
         }
-        out.push_str(&after[..size]);
-        rest = after[size..].strip_prefix("\r\n")?;
+        // get() not indexing: a crafted size splitting a UTF-8
+        // char must error, not panic the receiver thread.
+        out.push_str(after.get(..size)?);
+        rest = after.get(size..)?.strip_prefix("\r\n")?;
     }
 }

@@ -9,9 +9,34 @@ use std::collections::BTreeMap;
 /// during replay they stop at a breakpoint rather than silently
 /// executing something nobody vetted.
 pub fn classify_tool(name: &str) -> EffectClass {
-    let lowered = name.to_lowercase();
+    // Segment-based, not substring: "already_done" contains
+    // "read" and "checkout" contains "check", but neither is a
+    // read-only tool. Split on separators and camelCase humps.
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase()
+                && current
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_lowercase())
+            {
+                segments.push(current.to_lowercase());
+                current = String::new();
+            }
+            current.push(ch);
+        } else if !current.is_empty() {
+            segments.push(current.to_lowercase());
+            current = String::new();
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current.to_lowercase());
+    }
     const READ_ONLY: &[&str] = &[
-        "read", "get", "list", "search", "fetch", "query", "view", "describe", "check",
+        "read", "get", "list", "search", "fetch", "query", "view", "describe", "check", "find",
+        "show", "inspect", "load",
     ];
     const DANGEROUS: &[&str] = &[
         "delete",
@@ -21,17 +46,51 @@ pub fn classify_tool(name: &str) -> EffectClass {
         "pay",
         "transfer",
         "execute",
-        "run_command",
+        "exec",
+        "run",
+        "shell",
+        "eval",
         "write",
         "create",
         "update",
         "post",
         "publish",
         "deploy",
+        "upload",
+        "move",
+        "rename",
+        "edit",
+        "patch",
+        "insert",
+        "drop",
+        "truncate",
+        "kill",
+        "grant",
+        "revoke",
+        "approve",
+        "sign",
+        "mint",
+        "buy",
+        "sell",
+        "book",
+        "cancel",
+        "refund",
+        "withdraw",
+        "deposit",
+        "checkout",
+        "billing",
+        "subscribe",
+        "payout",
+        "broadcast",
     ];
-    if DANGEROUS.iter().any(|word| lowered.contains(word)) {
+    if segments.iter().any(|s| DANGEROUS.contains(&s.as_str())) {
         EffectClass::Dangerous
-    } else if READ_ONLY.iter().any(|word| lowered.contains(word)) {
+    } else if segments
+        .first()
+        .is_some_and(|s| READ_ONLY.contains(&s.as_str()))
+    {
+        // Read-only verb must lead: "search_and_exfiltrate"
+        // style names do not get a free pass from a later word.
         EffectClass::ReadOnly
     } else {
         EffectClass::Dangerous

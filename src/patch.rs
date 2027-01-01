@@ -27,6 +27,10 @@ pub fn find_origin(workspace: &Path, prompt: &str) -> Option<PromptOrigin> {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
+            // Never follow symlinks out of the workspace.
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             if path.is_dir() {
                 if !matches!(
                     name.as_str(),
