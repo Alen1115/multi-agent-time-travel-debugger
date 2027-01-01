@@ -170,7 +170,13 @@ pub struct ProxyHandler {
     pub mode: GatewayMode,
     pub agent: String,
     pub shield: bool,
-    pending: std::collections::VecDeque<EffectRequest>,
+    /// The one in-flight request for THIS handler instance.
+    /// hudsucker clones the handler per request and passes the
+    /// same clone to handle_response, and &mut self prevents
+    /// concurrent use of one instance — so a single slot pairs
+    /// correctly even when responses complete out of order,
+    /// where a shared FIFO queue would misattribute them.
+    pending: Option<(EffectRequest, String)>,
     current_agent: String,
     events: crate::ring::RingBuffer<(String, String, Value)>,
 }
@@ -187,17 +193,21 @@ impl ProxyHandler {
             mode,
             agent: agent.to_string(),
             shield: false,
-            pending: std::collections::VecDeque::new(),
+            pending: None,
             current_agent: agent.to_string(),
             events: crate::ring::RingBuffer::new(4096),
         }
     }
 
     fn record_event(&self, kind: &str, payload: Value) {
+        self.record_event_as(&self.current_agent.clone(), kind, payload);
+    }
+
+    fn record_event_as(&self, agent: &str, kind: &str, payload: Value) {
         // Ring buffer first (never blocks on the session lock
         // for long), then flush into the causal DAG.
         self.events
-            .push((self.current_agent.clone(), kind.to_string(), payload));
+            .push((agent.to_string(), kind.to_string(), payload));
         let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         for (agent, kind, payload) in self.events.drain() {
             let parents: Vec<u64> = guard
@@ -210,6 +220,18 @@ impl ProxyHandler {
                 .unwrap_or_default();
             guard.dag.record(&agent, &kind, &parents, payload);
         }
+    }
+
+    fn begin_request(&mut self, effect: EffectRequest) {
+        debug_assert!(
+            self.pending.is_none(),
+            "handler reused with request in flight"
+        );
+        self.pending = Some((effect, self.current_agent.clone()));
+    }
+
+    fn finish_request(&mut self) -> Option<(EffectRequest, String)> {
+        self.pending.take()
     }
 }
 
@@ -424,7 +446,7 @@ impl HttpHandler for ProxyHandler {
                 }
             }
         }
-        self.pending.push_back(effect);
+        self.begin_request(effect);
         RequestOrResponse::Request(Request::from_parts(parts, Body::from(bytes)))
     }
 
@@ -433,6 +455,10 @@ impl HttpHandler for ProxyHandler {
         _ctx: &HttpContext,
         err: hudsucker::hyper_util::client::legacy::Error,
     ) -> Response<Body> {
+        // Upstream failed: no response will arrive for the
+        // in-flight request, so clear its slot instead of
+        // pairing the next response with it.
+        self.pending = None;
         eprintln!("MATD proxy upstream error: {err}");
         Response::builder()
             .status(StatusCode::BAD_GATEWAY)
@@ -447,7 +473,7 @@ impl HttpHandler for ProxyHandler {
             // Do not hand the client a partial body under the
             // original content-length, and do not record it as
             // if it were the whole response.
-            let _ = self.pending.pop_front();
+            self.pending = None;
             return Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
                 .header("x-matd-source", "body-too-large")
@@ -461,7 +487,7 @@ impl HttpHandler for ProxyHandler {
                         .unwrap()
                 });
         }
-        if let Some(effect) = self.pending.pop_front() {
+        if let Some((effect, agent)) = self.finish_request() {
             if self.mode == GatewayMode::Record {
                 let headers = parts
                     .headers
@@ -488,7 +514,8 @@ impl HttpHandler for ProxyHandler {
                     let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
                     guard.gateway.record_response(&effect, response);
                 }
-                self.record_event(
+                self.record_event_as(
+                    &agent,
                     "http:record",
                     json!({"method": effect.method, "target": effect.target, "status": parts.status.as_u16()}),
                 );
@@ -631,4 +658,41 @@ pub async fn run_proxy(
         .build()?;
     proxy.start().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn effect(target: &str) -> EffectRequest {
+        EffectRequest {
+            method: "POST".to_string(),
+            target: target.to_string(),
+            body: json!({}),
+            class: EffectClass::Dangerous,
+            auth_fingerprint: None,
+        }
+    }
+
+    /// Concurrent pairs live on separate handler clones;
+    /// completing them in reverse order must not cross-pair.
+    #[test]
+    fn out_of_order_completion_pairs_correctly() {
+        let session = Arc::new(Mutex::new(Session::default()));
+        let base = ProxyHandler::new(session, GatewayMode::Record, "agent");
+        let mut first = base.clone();
+        first.current_agent = "Planner AI".to_string();
+        first.begin_request(effect("http://example.com/first"));
+        let mut second = base.clone();
+        second.current_agent = "Coder AI".to_string();
+        second.begin_request(effect("http://example.com/second"));
+
+        let (effect2, agent2) = second.finish_request().unwrap();
+        assert_eq!(effect2.target, "http://example.com/second");
+        assert_eq!(agent2, "Coder AI");
+        let (effect1, agent1) = first.finish_request().unwrap();
+        assert_eq!(effect1.target, "http://example.com/first");
+        assert_eq!(agent1, "Planner AI");
+        assert!(first.finish_request().is_none());
+    }
 }

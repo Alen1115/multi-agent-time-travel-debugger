@@ -257,6 +257,36 @@ pub fn scrub_text(text: &str) -> (String, usize) {
     (out, hits)
 }
 
+/// Scrub a text attachment (manifests, pins, frozen-env and
+/// fingerprint JSON, notes) before it enters a shareable
+/// capsule. Binary attachments (zstd CAS objects) are not
+/// valid UTF-8 and pass through untouched — scrubbing them
+/// would corrupt the object; secret files are already kept
+/// out of snapshots, so objects should not carry keys.
+/// Returns (bytes, redactions).
+pub fn scrub_attachment(bytes: &[u8]) -> (Vec<u8>, usize) {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return (bytes.to_vec(), 0);
+    };
+    // JSON attachments get structural redaction (secret-named
+    // fields) plus free-text scrubbing inside string values.
+    if let Ok(mut value) = serde_json::from_str::<Value>(text) {
+        let hits = redact_value(&mut value);
+        if hits > 0 {
+            if let Ok(encoded) = serde_json::to_vec(&value) {
+                return (encoded, hits);
+            }
+        }
+        return (bytes.to_vec(), 0);
+    }
+    let (scrubbed, hits) = scrub_text(text);
+    if hits > 0 {
+        (scrubbed.into_bytes(), hits)
+    } else {
+        (bytes.to_vec(), 0)
+    }
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -406,6 +436,12 @@ pub fn save_capsule(session: &Session, path: &Path, redact: bool) -> io::Result<
             .map_err(io::Error::other)?;
         }
         for (name, bytes) in &session.attachments {
+            let (bytes, hits) = if redact {
+                scrub_attachment(bytes)
+            } else {
+                (bytes.clone(), 0)
+            };
+            redactions += hits;
             conn.execute(
                 "INSERT INTO attachments (name, bytes) VALUES (?1, ?2)",
                 params![name, bytes],

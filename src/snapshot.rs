@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub type SnapshotId = u64;
@@ -58,6 +58,85 @@ fn hash_file_streaming(path: &Path) -> io::Result<String> {
         hasher.update(&buffer[..read]);
     }
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn unique_temp(dir: &Path, tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    dir.join(format!(
+        ".tmp-{tag}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Stream a file into a zstd object while re-hashing it, so a
+/// multi-GB file never sits in RAM and a file that changed
+/// after the first hash pass is caught before publishing.
+fn stream_compress_verified(source: &Path, temp: &Path, expected_hash: &str) -> io::Result<u64> {
+    let mut input = fs::File::open(source)?;
+    let output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp)?;
+    let mut encoder = zstd::stream::write::Encoder::new(output, 3)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        encoder.write_all(&buffer[..read])?;
+    }
+    if hasher.finalize().to_hex().to_string() != expected_hash {
+        drop(encoder);
+        let _ = fs::remove_file(temp);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file changed during snapshot capture; retry",
+        ));
+    }
+    let output = encoder
+        .finish()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    output.sync_all()?;
+    Ok(output.metadata()?.len())
+}
+
+/// Stream-decompress an object to a temp file while verifying
+/// its hash; the destination is only replaced after the whole
+/// object checks out, and RAM use stays at one buffer.
+fn stream_decompress_verified(object: &Path, temp: &Path, expected_hash: &str) -> io::Result<()> {
+    let input = fs::File::open(object)?;
+    let mut decoder = zstd::stream::read::Decoder::new(input)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = decoder.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        output.write_all(&buffer[..read])?;
+    }
+    output.sync_all()?;
+    if hasher.finalize().to_hex().to_string() != expected_hash {
+        drop(output);
+        let _ = fs::remove_file(temp);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("object {expected_hash} failed integrity check"),
+        ));
+    }
+    Ok(())
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -433,33 +512,43 @@ impl CasStore {
             // Single-file databases are captured through the
             // SQLite Online Backup API: a consistent copy even
             // while an agent holds the database open in WAL mode.
-            let backup_bytes = if is_sqlite_file(&path) {
-                Some(sqlite_online_backup(&path)?)
+            // SQLite backup lands in a temp file, never RAM.
+            let backup_path = if is_sqlite_file(&path) {
+                sqlite_online_backup(&path)?
             } else {
                 None
             };
-            let hash = match &backup_bytes {
-                Some(bytes) => blake3::hash(bytes).to_hex().to_string(),
-                None => hash_file_streaming(&path)?,
-            };
+            let source = backup_path.as_deref().unwrap_or(&path);
+            let hash = hash_file_streaming(source)?;
             let object = self.objects_dir().join(&hash);
             if !object.exists() {
-                let bytes = match backup_bytes {
-                    Some(bytes) => bytes,
-                    None => fs::read(&path)?,
-                };
-                if blake3::hash(&bytes).to_hex().to_string() != hash {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "file changed during snapshot capture; retry",
-                    ));
+                let temp = unique_temp(&self.objects_dir(), &hash);
+                let stored = stream_compress_verified(source, &temp, &hash);
+                match stored {
+                    Ok(len) => {
+                        stats.new_bytes_stored += len;
+                        if let Err(e) = fs::rename(&temp, &object) {
+                            let _ = fs::remove_file(&temp);
+                            // Another capture may have published
+                            // the same object first; that is fine.
+                            if !object.exists() {
+                                if let Some(bp) = &backup_path {
+                                    let _ = fs::remove_file(bp);
+                                }
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(bp) = &backup_path {
+                            let _ = fs::remove_file(bp);
+                        }
+                        return Err(e);
+                    }
                 }
-                let compressed = zstd::encode_all(&bytes[..], 3)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                stats.new_bytes_stored += compressed.len() as u64;
-                let temp = self.objects_dir().join(format!(".tmp-{hash}"));
-                fs::write(&temp, &compressed)?;
-                fs::rename(&temp, &object)?;
+            }
+            if let Some(bp) = &backup_path {
+                let _ = fs::remove_file(bp);
             }
             #[cfg(unix)]
             {
@@ -644,16 +733,18 @@ impl CasStore {
                     }
                 }
             }
-            let compressed = fs::read(self.objects_dir().join(hash))?;
-            let bytes = zstd::decode_all(&compressed[..])
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if blake3::hash(&bytes).to_hex().to_string() != *hash {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("object {hash} failed integrity check"),
-                ));
+            // Stream to a sibling temp, verify, then swap in:
+            // a corrupt object never truncates the live file.
+            let parent = destination.parent().unwrap_or(&self.workspace);
+            let temp = unique_temp(parent, hash);
+            stream_decompress_verified(&self.objects_dir().join(hash), &temp, hash)?;
+            if destination.exists() {
+                fs::remove_file(&destination)?;
             }
-            fs::write(&destination, &bytes)?;
+            if let Err(e) = fs::rename(&temp, &destination) {
+                let _ = fs::remove_file(&temp);
+                return Err(e);
+            }
             if is_sqlite_file(&destination) {
                 // Stale WAL/SHM from the rewound-away future would
                 // corrupt the restored database; remove them.
@@ -688,7 +779,7 @@ fn is_sqlite_file(path: &Path) -> bool {
 /// Consistent single-file database copy via the SQLite Online
 /// Backup API. DuckDB files share the same single-file shape and
 /// are copied as plain files when SQLite cannot open them.
-fn sqlite_online_backup(path: &Path) -> io::Result<Vec<u8>> {
+fn sqlite_online_backup(path: &Path) -> io::Result<Option<PathBuf>> {
     let temp = std::env::temp_dir().join(format!(
         "matd-backup-{}-{}.db",
         std::process::id(),
@@ -696,20 +787,23 @@ fn sqlite_online_backup(path: &Path) -> io::Result<Vec<u8>> {
             .to_hex()
             .as_str()[..12]
     ));
-    let result = (|| -> io::Result<Vec<u8>> {
+    let _ = fs::remove_file(&temp);
+    let result = (|| -> io::Result<()> {
         let source =
             rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         source
             .backup(rusqlite::DatabaseName::Main, &temp, None)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::read(&temp)
+        Ok(())
     })();
-    let _ = fs::remove_file(&temp);
     match result {
-        Ok(bytes) => Ok(bytes),
-        // Not actually SQLite (e.g. DuckDB): plain consistent-enough
-        // file copy, still content-addressed like everything else.
-        Err(_) => fs::read(path),
+        Ok(()) => Ok(Some(temp)),
+        // Not actually SQLite (e.g. DuckDB): capture the file
+        // itself, still streamed and content-addressed.
+        Err(_) => {
+            let _ = fs::remove_file(&temp);
+            Ok(None)
+        }
     }
 }
