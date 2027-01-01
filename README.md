@@ -8,6 +8,13 @@ replayed without repeating irreversible side effects.
 
 ## Install (one line, no Rust, no Node)
 
+npm (any OS with Node):
+
+```sh
+npx matd help
+# or: npm install -g matd
+```
+
 Windows (winget — package submitted, awaiting Microsoft approval; until then use the PowerShell line below):
 
 ```powershell
