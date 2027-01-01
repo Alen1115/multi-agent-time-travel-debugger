@@ -28,14 +28,18 @@ pub(crate) fn resolve_program(
     avoid_dir: Option<&std::path::Path>,
 ) -> Option<std::path::PathBuf> {
     let avoid = avoid_dir.and_then(|dir| std::fs::canonicalize(dir).ok());
-    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
+    // System directories first: a writable PATH entry placed
+    // ahead of System32//usr/bin must not shadow curl/git for
+    // update/fingerprint. PATH is only a fallback.
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     #[cfg(unix)]
     dirs.extend(["/usr/bin", "/bin", "/usr/local/bin"].map(std::path::PathBuf::from));
     #[cfg(windows)]
     if let Some(system_root) = std::env::var_os("SystemRoot") {
         dirs.push(std::path::PathBuf::from(system_root).join("System32"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
     }
     for dir in dirs {
         if !dir.is_absolute() {

@@ -133,8 +133,8 @@ pub fn pr_draft(failing_step: usize, results: &[VariantResult]) -> String {
             let fence = "`".repeat(longest_run.max(2) + 1);
             format!(
                 "## MATD overnight fix\n\n\
-                 Production failed at step {failing_step}. In the sandbox I replayed \
-                 {total} counterfactual branches at zero API cost.\n\n\
+                 Production failed at step {failing_step}. I scored {total} prompt variants \
+                 against the recorded branch and its pinned assertions (no live replay).\n\n\
                  **Winning variant #{index}** ({strategy}): passes {passed}/{pins} \
                  pinned assertions, {tokens} tokens (${cost:.4}).\n\n\
                  ### New prompt\n\n{fence}\n{prompt}\n{fence}\n\n\
@@ -164,8 +164,8 @@ pub fn pr_draft(failing_step: usize, results: &[VariantResult]) -> String {
             };
             format!(
                 "## MATD overnight report\n\n\
-                 Production failed at step {failing_step}. I replayed {total} \
-                 counterfactual branches; {reason}. \
+                 Production failed at step {failing_step}. I scored {total} \
+                 prompt variants against the recorded branch; {reason}. \
                  Human judgment needed — no prompt change proposed.\n",
                 total = results.len(),
                 reason = reason,

@@ -940,11 +940,23 @@ fn audit_round_unicode_panics_and_classification() {
     let _ = matd::effects::normalize_percent("/%aé");
     let v = matd::shield::preview(
         &serde_json::json!({"tool":"pay","amount":5000}),
-        &[], &matd::shield::RedLine::defaults(), 0);
+        &[],
+        &matd::shield::RedLine::defaults(),
+        0,
+    );
     assert_eq!(v.decision, matd::shield::ShieldDecision::Freeze);
     // MCP acronym laundering
-    assert_ne!(matd::mcp::classify_tool("getHTTPDelete"), matd::effects::EffectClass::ReadOnly);
+    assert_ne!(
+        matd::mcp::classify_tool("getHTTPDelete"),
+        matd::effects::EffectClass::ReadOnly
+    );
     // HTTP dangerous verbs + _method last wins
-    assert_eq!(matd::proxy::classify_http_target("GET","/buy-now",false), matd::effects::EffectClass::Dangerous);
-    assert_eq!(matd::proxy::classify_http_target("GET","/?_method=get&_method=delete",false), matd::effects::EffectClass::Dangerous);
+    assert_eq!(
+        matd::proxy::classify_http_target("GET", "/buy-now", false),
+        matd::effects::EffectClass::Dangerous
+    );
+    assert_eq!(
+        matd::proxy::classify_http_target("GET", "/?_method=get&_method=delete", false),
+        matd::effects::EffectClass::Dangerous
+    );
 }

@@ -34,7 +34,10 @@ pub fn infer_agent(header_name: Option<&str>, body: &Value, fallback: &str) -> S
         // later must not merge into one lane, and a 24-bit hash
         // collides by birthday around a few thousand agents.
         let head: String = system.chars().take(512).collect();
-        let digest = Sha256::digest(head.as_bytes());
+        // Hash the FULL prompt: agents sharing a boilerplate
+        // opening and diverging after char 512 are different
+        // lanes. Only the role hint reads the head.
+        let digest = Sha256::digest(system.as_bytes());
         let short: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
         let role = role_hint(&head);
         return match role {
@@ -63,7 +66,17 @@ fn content_text(value: &Value) -> Option<String> {
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(text);
+            // Cap the copy: identity needs the prompt, not a
+            // second full copy of a multi-MB content array.
+            let remaining = 64 * 1024usize.saturating_sub(out.len());
+            if remaining == 0 {
+                break;
+            }
+            let mut end = remaining.min(text.len());
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&text[..end]);
         }
     }
     if out.is_empty() {

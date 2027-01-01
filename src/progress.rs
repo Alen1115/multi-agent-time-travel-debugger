@@ -13,15 +13,32 @@ pub struct Progress {
 }
 
 fn progress_path() -> Option<PathBuf> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))?;
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join(".matd").join("progress.json"))
 }
 
 pub fn load() -> Progress {
-    let Some(path) = progress_path() else { return Progress::default() };
-    let Ok(text) = std::fs::read_to_string(&path) else { return Progress::default() };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Progress::default() };
+    let Some(path) = progress_path() else {
+        return Progress::default();
+    };
+    // Capped read: a crafted progress.json must not OOM the
+    // no-arg help path.
+    let text = {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        match std::fs::File::open(&path)
+            .and_then(|file| file.take(64 * 1024).read_to_string(&mut buf))
+        {
+            Ok(_) => buf,
+            Err(_) => return Progress::default(),
+        }
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Progress::default();
+    };
     Progress {
         last_capsule: v["last_capsule"].as_str().map(str::to_string),
         last_command: v["last_command"].as_str().map(str::to_string),
@@ -41,9 +58,32 @@ pub fn save(p: &Progress) {
         "last_step": p.last_step,
         "updated_unix": p.updated_unix,
     });
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, v.to_string()).is_ok() {
+    // Unique temp + owner-only: last_command can contain
+    // credential arguments, and a fixed temp name lets
+    // concurrent writers clobber each other.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "json.tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(v.to_string().as_bytes())
+    })();
+    if written.is_ok() {
         let _ = std::fs::rename(&tmp, &path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 

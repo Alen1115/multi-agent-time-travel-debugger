@@ -258,6 +258,13 @@ fn clone_tree_inner(
             .to_path_buf();
         let target = destination.join(&relative);
         if file_type.is_dir() {
+            let relative = path
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if crate::snapshot::is_secret_path(&relative) {
+                continue;
+            }
             // Never clone our own object store, VCS internals or
             // regenerable dependency trees into a snapshot.
             if matches!(
@@ -278,7 +285,11 @@ fn clone_tree_inner(
             }
             clone_tree_inner(root, &path, destination, exclude, stats)?;
         } else if file_type.is_file() {
-            if crate::snapshot::is_secret_file(&entry.file_name().to_string_lossy()) {
+            let relative = path
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if crate::snapshot::is_secret_path(&relative) {
                 continue;
             }
             let bytes = fs::metadata(&path)?.len();

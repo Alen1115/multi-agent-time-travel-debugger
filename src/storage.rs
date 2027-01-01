@@ -68,6 +68,13 @@ pub struct SaveReport {
 }
 
 const MAGIC: &[u8] = b"MATD1\n";
+/// Load-time ceilings. A capsule is a debug artifact, not a
+/// database dump: beyond these counts/sizes it is treated as
+/// a memory-exhaustion attempt, however valid its hash is.
+const MAX_CAPSULE_EVENTS: usize = 1_000_000;
+const MAX_CAPSULE_RECORDINGS: usize = 100_000;
+const MAX_CAPSULE_ATTACHMENT_BYTES: i64 = 256 * 1024 * 1024;
+const MAX_CAPSULE_ROW_BYTES: i64 = 64 * 1024 * 1024;
 const SECRET_KEY_PARTS: &[&str] = &[
     "api_key",
     "api-key",
@@ -83,6 +90,9 @@ const SECRET_KEY_PARTS: &[&str] = &[
     "cookie",
     "credential",
     "session_id",
+    "credit_card",
+    "creditcard",
+    "card_number",
     "sessionid",
     "auth_token",
     "x-auth",
@@ -154,6 +164,13 @@ pub fn redact_value(value: &mut Value) -> usize {
                                     | "session"
                                     | "credential"
                                     | "credentials"
+                                    | "pwd"
+                                    | "passphrase"
+                                    | "otp"
+                                    | "pin"
+                                    | "ssn"
+                                    | "cvv"
+                                    | "cvc"
                             )
                         });
                 if segment_secret || SECRET_KEY_PARTS.iter().any(|part| lowered.contains(part)) {
@@ -170,6 +187,20 @@ pub fn redact_value(value: &mut Value) -> usize {
             count
         }
         Value::Array(items) => items.iter_mut().map(redact_value).sum(),
+        Value::Number(number) => {
+            // A card number as a JSON number, not a string:
+            // 13-19 digits passing Luhn is a card, not an id.
+            let digits = number.to_string();
+            if (13..=19).contains(&digits.len())
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && luhn_ok(&digits)
+            {
+                *value = Value::String("[REDACTED]".to_string());
+                1
+            } else {
+                0
+            }
+        }
         Value::String(text) => {
             // A PEM private key embedded in a payload string:
             // token scrubbing would leave the header and any
@@ -730,6 +761,13 @@ fn create_temp_db(tag: &str) -> io::Result<PathBuf> {
             .open(&path)
         {
             Ok(file) => {
+                // Plaintext session copy in a shared temp dir:
+                // owner-only from creation.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                }
                 drop(file);
                 return Ok(path);
             }
@@ -1068,6 +1106,11 @@ pub fn save_capsule_with_options(
             }
         }
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600));
+    }
     if let Err(e) = fs::rename(&temp_path, path) {
         let _ = fs::remove_file(&temp_path);
         return Err(e);
@@ -1082,47 +1125,44 @@ pub fn save_capsule_with_options(
 
 /// Load a capsule, verifying integrity before trusting its history.
 pub fn load_capsule(path: &Path) -> io::Result<Session> {
-    // Bound the read itself: the decompressed DB is capped at
-    // 512 MiB below, so a capsule file far beyond that can
-    // only be a memory-exhaustion attempt, not a real session.
+    // Stream the capsule: the previous loader held the whole
+    // compressed file (up to 640 MiB) AND the whole decompressed
+    // DB (up to 512 MiB) in RAM at once, so a crafted capsule
+    // could force >1 GiB before any validation ran. Now the
+    // header is read first, then zstd decompresses straight to
+    // the temp DB file while hashing, with a hard cap.
     const MAX_CAPSULE_BYTES: u64 = 640 * 1024 * 1024;
+    const MAX_DB_BYTES: u64 = 512 * 1024 * 1024;
     if fs::metadata(path)?.len() > MAX_CAPSULE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "capsule file exceeds maximum size",
         ));
     }
-    let mut raw = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_CAPSULE_BYTES + 1)
-        .read_to_end(&mut raw)?;
-    if raw.len() as u64 > MAX_CAPSULE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "capsule file exceeds maximum size",
-        ));
-    }
-    if !raw.starts_with(MAGIC) {
+    let mut file = io::BufReader::new(fs::File::open(path)?);
+    let mut magic = [0u8; 6];
+    file.read_exact(&mut magic)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not a MATD capsule"))?;
+    if magic != MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "not a MATD capsule",
         ));
     }
-    let rest = &raw[MAGIC.len()..];
-    if rest.len() < 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated header",
-        ));
-    }
-    let header_len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-    if header_len > 1_000_000 || 4 + header_len > rest.len() {
+    let mut len_bytes = [0u8; 4];
+    file.read_exact(&mut len_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "truncated header"))?;
+    let header_len = u32::from_le_bytes(len_bytes) as usize;
+    if header_len > 1_000_000 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "capsule header length out of bounds",
         ));
     }
-    let header: CapsuleHeader = serde_json::from_slice(&rest[4..4 + header_len])
+    let mut header_bytes = vec![0u8; header_len];
+    file.read_exact(&mut header_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "truncated header"))?;
+    let header: CapsuleHeader = serde_json::from_slice(&header_bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if header.version != 1 {
         return Err(io::Error::new(
@@ -1130,24 +1170,106 @@ pub fn load_capsule(path: &Path) -> io::Result<Session> {
             format!("unsupported capsule version {}", header.version),
         ));
     }
-    // Cap decompression so a crafted capsule cannot expand into a
-    // memory-exhaustion bomb. 512 MiB is far beyond any real session.
-    let mut db_bytes = Vec::new();
-    zstd::stream::read::Decoder::new(&rest[4 + header_len..])?
-        .take(512 * 1024 * 1024)
-        .read_to_end(&mut db_bytes)?;
-    if sha256_hex(&db_bytes) != header.sha256 {
+    // Header counts are attacker-controlled until verified, but
+    // absurd counts can be refused before decompressing at all.
+    if header.events > MAX_CAPSULE_EVENTS || header.recordings > MAX_CAPSULE_RECORDINGS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "capsule integrity check failed: contents were altered",
+            "capsule declares too many events/recordings",
         ));
     }
-
     let db_path = create_temp_db("load")?;
     let _db_guard = TempDbGuard(db_path.clone());
-    fs::write(&db_path, &db_bytes)?;
+    {
+        let mut decoder = zstd::stream::read::Decoder::new(file)?;
+        let mut out = fs::OpenOptions::new().write(true).open(&db_path)?;
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = decoder.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            total += read as u64;
+            if total > MAX_DB_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "capsule decompressed size exceeds maximum",
+                ));
+            }
+            hasher.update(&buffer[..read]);
+            out.write_all(&buffer[..read])?;
+        }
+        out.flush()?;
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if digest != header.sha256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "capsule integrity check failed: contents were altered",
+            ));
+        }
+    }
+
     let session = {
         let conn = Connection::open(&db_path).map_err(io::Error::other)?;
+        // Keep SQLite's own footprint small on a crafted DB and
+        // preflight row counts/sizes BEFORE collecting rows:
+        // header counts were previously checked only after every
+        // event/recording/attachment was already in RAM.
+        let _ = conn
+            .execute_batch("PRAGMA mmap_size=0; PRAGMA cache_size=-2000; PRAGMA query_only=ON;");
+        let preflight = |sql: &str| -> io::Result<(i64, i64, i64)> {
+            conn.query_row(sql, [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(io::Error::other)
+        };
+        let (event_rows, event_bytes, event_max_row) = preflight(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(agent)+LENGTH(kind)+LENGTH(parents)+LENGTH(clock)+LENGTH(payload)),0), COALESCE(MAX(LENGTH(payload)),0) FROM events",
+        )?;
+        let (recording_rows, recording_bytes, recording_max_row) = preflight(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(semantic_hash)+LENGTH(response)),0), COALESCE(MAX(LENGTH(response)),0) FROM recordings",
+        )?;
+        if event_rows < 0
+            || recording_rows < 0
+            || event_rows as usize != header.events
+            || recording_rows as usize != header.recordings
+            || event_rows as usize > MAX_CAPSULE_EVENTS
+            || recording_rows as usize > MAX_CAPSULE_RECORDINGS
+            || event_max_row > MAX_CAPSULE_ROW_BYTES
+            || recording_max_row > MAX_CAPSULE_ROW_BYTES
+            || event_bytes > MAX_DB_BYTES as i64
+            || recording_bytes > MAX_DB_BYTES as i64
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "capsule contents exceed load limits",
+            ));
+        }
+        // Attachments are copied wholesale into RAM; cap their
+        // total before reading any of them.
+        if let Ok((count, total, max_row)) = preflight(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(name)+LENGTH(bytes)),0), COALESCE(MAX(LENGTH(bytes)),0) FROM attachments",
+        ) {
+            if count > 100_000
+                || total > MAX_CAPSULE_ATTACHMENT_BYTES
+                || max_row > MAX_CAPSULE_ATTACHMENT_BYTES
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "capsule attachments exceed load limits",
+                ));
+            }
+        }
         let mut stmt = conn
             .prepare("SELECT id, agent, kind, parents, clock, payload FROM events ORDER BY id")
             .map_err(io::Error::other)?;

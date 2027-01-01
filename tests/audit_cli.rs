@@ -62,6 +62,8 @@ fn spawn_server(args: &[&str]) -> Server {
     Server(
         Command::new(env!("CARGO_BIN_EXE_matd"))
             .args(args)
+            .env("MATD_UI_TOKEN", "test-token")
+            .env("MATD_OTEL_TOKEN", "test-token")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -367,7 +369,7 @@ fn ui_server_host_path_and_method_checks() {
     wait_for_port(port);
     let ok = raw_http(
         port,
-        &format!("GET /api/session HTTP/1.1\r\nHost: [::1]:{port}\r\n\r\n"),
+        &format!("GET /api/session?token=test-token HTTP/1.1\r\nHost: [::1]:{port}\r\n\r\n"),
     );
     assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
     let evil = raw_http(
@@ -384,7 +386,9 @@ fn ui_server_host_path_and_method_checks() {
     assert!(duplicate.starts_with("HTTP/1.1 403"), "{duplicate}");
     let traversal = raw_http(
         port,
-        &format!("GET /%2e%2e%2fCargo.toml HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        &format!(
+            "GET /%2e%2e%2fCargo.toml?token=test-token HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        ),
     );
     assert!(
         traversal.starts_with("HTTP/1.1 400") || traversal.starts_with("HTTP/1.1 404"),
@@ -393,7 +397,7 @@ fn ui_server_host_path_and_method_checks() {
     assert!(!traversal.contains("[package]"), "{traversal}");
     let post = raw_http(
         port,
-        &format!("POST /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        &format!("POST /api/session?token=test-token HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
     );
     assert!(post.starts_with("HTTP/1.1 405"), "{post}");
 }
@@ -419,7 +423,7 @@ fn otel_receiver_framing_and_honest_status() {
     let ok = raw_http(
         port,
         &format!(
-            "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type:application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer test-token\r\nContent-Type:application/json\r\nContent-Length: {}\r\n\r\n{}",
             payload.len(),
             payload
         ),
@@ -429,7 +433,7 @@ fn otel_receiver_framing_and_honest_status() {
     let invalid = raw_http(
         port,
         &format!(
-            "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\n{{oops"
+            "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\n{{oops"
         ),
     );
     assert!(
@@ -449,7 +453,7 @@ fn otel_receiver_framing_and_honest_status() {
     let chunked = raw_http(
         port,
         &format!(
-            "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
             payload.len(),
             payload
         ),

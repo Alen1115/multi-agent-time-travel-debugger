@@ -214,7 +214,39 @@ pub fn is_secret_file(name: &str) -> bool {
         || lower == "kubeconfig"
         || lower.ends_with(".tfstate")
         || lower.contains(".tfstate.")
-        || lower == "matd-ca-key.pem" || lower.ends_with(".env") || lower == "secrets.yaml" || lower == "secrets.yml" || lower.contains("credentials") || lower.ends_with(".p8") || lower.ends_with(".der") || lower.ends_with(".kdbx") || lower.ends_with(".ovpn") || lower.ends_with(".tfvars") || lower == "config" && false
+        || lower == "matd-ca-key.pem"
+        || lower.ends_with(".env")
+        || lower == "secrets.yaml"
+        || lower == "secrets.yml"
+        || lower.contains("credentials")
+        || lower.ends_with(".p8")
+        || lower.ends_with(".der")
+        || lower.ends_with(".kdbx")
+        || lower.ends_with(".ovpn")
+        || lower.ends_with(".tfvars")
+}
+
+/// Path-aware secret check: some credentials are only secret
+/// by location (.docker/config.json holds registry auth,
+/// .kube/config holds cluster tokens, anything under .ssh/
+/// or a secrets/ directory). Name-only checks missed those.
+pub fn is_secret_path(relative: &str) -> bool {
+    let lower = relative.to_lowercase().replace('\\', "/");
+    let parts: Vec<&str> = lower.split('/').collect();
+    if parts.iter().any(|part| is_secret_file(part)) {
+        return true;
+    }
+    if parts
+        .iter()
+        .any(|part| matches!(*part, ".ssh" | "secrets" | ".aws" | ".gnupg"))
+    {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        ".docker/config.json" | ".kube/config" | ".config/gcloud/credentials.db"
+    ) || lower.ends_with("/.docker/config.json")
+        || lower.ends_with("/.kube/config")
 }
 
 /// A manifest path is safe to restore only as a plain relative
@@ -228,10 +260,13 @@ fn manifest_path_unsafe(relative: &str) -> bool {
         || relative.contains('\\')
         || Path::new(relative).is_absolute()
         || relative.split('/').any(|part| {
-            part == ".." || part == "." || part.is_empty()
+            part == ".."
+                || part == "."
+                || part.is_empty()
                 || DEFAULT_IGNORE.contains(&part)
                 || is_secret_file(part)
         })
+        || is_secret_path(relative)
 }
 
 /// Refuse if any component of `workspace/relative` that
@@ -242,21 +277,26 @@ fn manifest_path_unsafe(relative: &str) -> bool {
 /// only fail halfway through restore, after deletions.
 /// Detect it during pre-validation.
 fn manifest_paths_conflict<'a>(files: impl Iterator<Item = &'a String>, dirs: &[String]) -> bool {
+    // Prefix-set check, not O(n^2) pairwise: a crafted manifest
+    // with 100k files must not hang restore validation.
+    use std::collections::HashSet;
     let files: Vec<&String> = files.collect();
-    for (i, file) in files.iter().enumerate() {
-        if dirs.iter().any(|dir| dir == *file) {
-            return true;
-        }
-        if dirs.iter().any(|dir| dir.starts_with(&format!("{file}/"))) {
-            return true;
-        }
-        for other in &files[i + 1..] {
-            if other.starts_with(&format!("{file}/")) || file.starts_with(&format!("{other}/")) {
+    let file_set: HashSet<&str> = files.iter().map(|f| f.as_str()).collect();
+    let dir_set: HashSet<&str> = dirs.iter().map(|d| d.as_str()).collect();
+    let has_file_ancestor = |path: &str| {
+        let mut rest = path;
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            if file_set.contains(parent) {
                 return true;
             }
+            rest = parent;
         }
-    }
-    false
+        false
+    };
+    files
+        .iter()
+        .any(|file| dir_set.contains(file.as_str()) || has_file_ancestor(file))
+        || dirs.iter().any(|dir| has_file_ancestor(dir))
 }
 
 fn restore_path_through_symlink(workspace: &Path, relative: &str) -> bool {
@@ -319,9 +359,15 @@ fn collect_inner(
             continue;
         }
         if file_type.is_dir() {
+            // Secret directories (secrets/, .ssh/, .aws/) are
+            // neither traversed nor recorded: recording the dir
+            // made restore reject its own manifest as unsafe.
+            if is_secret_path(&relative) {
+                continue;
+            }
             dirs.push(path.clone());
             collect_inner(root, &path, ignore, out, dirs)?;
-        } else if file_type.is_file() && !is_secret_file(&name) {
+        } else if file_type.is_file() && !is_secret_path(&relative) {
             out.push(path);
         }
         // Symlinks are not followed: following them could escape the
@@ -645,7 +691,9 @@ impl CasStore {
             // WAL/SHM sidecars are folded into the database file by
             // the Online Backup API below; storing them separately
             // would capture an inconsistent moment.
-            if relative.ends_with("-wal") || relative.ends_with("-shm") {
+            if (relative.ends_with("-wal") || relative.ends_with("-shm"))
+                && is_sqlite_sidecar(&path)
+            {
                 continue;
             }
             let size = fs::metadata(&path)?.len();
@@ -669,17 +717,26 @@ impl CasStore {
                     format!("object path for {hash} is a directory; store is corrupt"),
                 ));
             }
-            if !object.exists() {
+            // A pre-planted corrupt object under this hash must
+            // not poison every future restore: verify existing
+            // objects and re-store on mismatch.
+            let object_ok = object.exists() && verify_object(&object, &hash).is_ok();
+            if !object_ok {
                 let temp = unique_temp(&self.objects_dir(), &hash);
                 let stored = stream_compress_verified(source, &temp, &hash);
                 match stored {
                     Ok(len) => {
                         stats.new_bytes_stored += len;
-                        if let Err(e) = fs::rename(&temp, &object) {
+                        // Replace a corrupt object atomically
+                        // where the platform allows; fall back to
+                        // remove+rename for Windows.
+                        let renamed = fs::rename(&temp, &object).or_else(|_| {
+                            let _ = fs::remove_file(&object);
+                            fs::rename(&temp, &object)
+                        });
+                        if let Err(e) = renamed {
                             let _ = fs::remove_file(&temp);
-                            // Another capture may have published
-                            // the same object first; that is fine.
-                            if !object.exists() {
+                            if verify_object(&object, &hash).is_err() {
                                 if let Some(bp) = &backup_path {
                                     let _ = fs::remove_file(bp);
                                 }
@@ -941,10 +998,41 @@ impl CasStore {
 }
 
 fn is_sqlite_file(path: &Path) -> bool {
-    matches!(
+    if matches!(
         path.extension().and_then(|ext| ext.to_str()),
         Some("db" | "sqlite" | "sqlite3" | "duckdb")
-    )
+    ) {
+        return true;
+    }
+    // Extensionless SQLite files exist; the magic header is
+    // authoritative. Without this their -wal was skipped
+    // while the DB itself was copied raw: inconsistent.
+    use std::io::Read as _;
+    let mut magic = [0u8; 16];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_ok()
+        && &magic == b"SQLite format 3\0"
+}
+
+/// True only for a real SQLite WAL/SHM sidecar. A plain file
+/// that merely ends in -wal/-shm (notes-wal) is user data:
+/// skipping it at capture and deleting it at restore was
+/// silent data loss.
+fn is_sqlite_sidecar(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let Some(base) = name
+        .strip_suffix("-wal")
+        .or_else(|| name.strip_suffix("-shm"))
+    else {
+        return false;
+    };
+    path.parent()
+        .map(|parent| is_sqlite_file(&parent.join(base)))
+        .unwrap_or(false)
 }
 
 /// Consistent single-file database copy via the SQLite Online

@@ -82,7 +82,30 @@ pub fn classify_http_target(method: &str, target: &str, has_idempotency_key: boo
         "patch",
         "mint",
         "sign",
-        "buy","book","move","debit","redeem","claim","activate","suspend","ban","logout","unsubscribe","invite","install","start","stop","trigger","notify","email","post","enable","disable","lock","add","set",
+        "buy",
+        "book",
+        "move",
+        "debit",
+        "redeem",
+        "claim",
+        "activate",
+        "suspend",
+        "ban",
+        "logout",
+        "unsubscribe",
+        "invite",
+        "install",
+        "start",
+        "stop",
+        "trigger",
+        "notify",
+        "email",
+        "post",
+        "enable",
+        "disable",
+        "lock",
+        "add",
+        "set",
     ];
     // Match whole path/query segments, not substrings:
     // "payload.example.com" must not trip the "pay" rule,
@@ -135,6 +158,9 @@ pub fn classify_http_target(method: &str, target: &str, has_idempotency_key: boo
     if DANGEROUS_WORDS
         .iter()
         .any(|word| segments.iter().any(|segment| segment == word))
+        || segments
+            .iter()
+            .any(|segment| crate::effects::segment_has_glued_dangerous(segment, DANGEROUS_WORDS))
     {
         return EffectClass::Dangerous;
     }
@@ -340,7 +366,17 @@ fn auth_fingerprint(headers: &hudsucker::hyper::header::HeaderMap) -> Option<Str
 /// check is case-insensitive), and hop-by-hop headers belong
 /// to the original connection, not this one.
 fn replayable_header(name: &str) -> bool {
-    if matches!(name.to_ascii_lowercase().as_str(), "set-cookie"|"location"|"strict-transport-security"|"access-control-allow-origin"|"refresh"|"alt-svc") { return false; }
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "set-cookie"
+            | "location"
+            | "strict-transport-security"
+            | "access-control-allow-origin"
+            | "refresh"
+            | "alt-svc"
+    ) {
+        return false;
+    }
     !matches!(
         name.to_ascii_lowercase().as_str(),
         "content-length"
@@ -392,6 +428,16 @@ pub struct ProxyHandler {
     /// correctly even when responses complete out of order,
     /// where a shared FIFO queue would misattribute them.
     pending: Option<(EffectRequest, String)>,
+    /// Per-run access token. None only for library/test use;
+    /// the CLI always sets one. Binding loopback alone let any
+    /// local process read replayed responses or poison a
+    /// recording.
+    pub auth_token: Option<String>,
+    /// Client addresses that proved the token on CONNECT.
+    /// MITM-decrypted inner requests carry no proxy auth, so
+    /// they are admitted only from a recently authed tunnel
+    /// (same source address/port), refreshed on each request.
+    authed_clients: Arc<Mutex<std::collections::HashMap<SocketAddr, std::time::Instant>>>,
     current_agent: String,
     events: crate::ring::RingBuffer<(String, String, Value)>,
 }
@@ -409,6 +455,8 @@ impl ProxyHandler {
             agent: agent.to_string(),
             shield: false,
             pending: None,
+            auth_token: None,
+            authed_clients: Arc::new(Mutex::new(std::collections::HashMap::new())),
             current_agent: agent.to_string(),
             events: crate::ring::RingBuffer::new(4096),
         }
@@ -437,6 +485,99 @@ impl ProxyHandler {
         }
     }
 
+    /// Verify the per-run token. Accepts Proxy-Authorization
+    /// (Basic matd:<token> or Bearer), an x-matd-token header,
+    /// a /t/<token>/ path prefix (SDK base-URL mode, stripped
+    /// before recording/forwarding), or a MITM inner request
+    /// from a tunnel that already proved the token.
+    fn check_auth(
+        &self,
+        ctx: &HttpContext,
+        parts: &mut hudsucker::hyper::http::request::Parts,
+    ) -> bool {
+        let Some(token) = &self.auth_token else {
+            return true;
+        };
+        let header_ok = parts
+            .headers
+            .get("x-matd-token")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| crate::token::token_matches(v.trim(), token))
+            || parts
+                .headers
+                .get("proxy-authorization")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    let v = v.trim();
+                    if let Some(bearer) = v
+                        .strip_prefix("Bearer ")
+                        .or_else(|| v.strip_prefix("bearer "))
+                    {
+                        crate::token::token_matches(bearer.trim(), token)
+                    } else if let Some(basic) = v
+                        .strip_prefix("Basic ")
+                        .or_else(|| v.strip_prefix("basic "))
+                    {
+                        base64_decode(basic.trim()).is_some_and(|decoded| {
+                            String::from_utf8(decoded).is_ok_and(|pair| {
+                                pair.split_once(':').is_some_and(|(user, pass)| {
+                                    user == "matd" && crate::token::token_matches(pass, token)
+                                })
+                            })
+                        })
+                    } else {
+                        false
+                    }
+                });
+        // SDK base-URL mode: http://127.0.0.1:<port>/t/<token>/v1
+        let mut path_ok = false;
+        if parts.uri.authority().is_none() {
+            if let Some(pq) = parts.uri.path_and_query().cloned() {
+                let path = pq.path();
+                if let Some(rest) = path.strip_prefix("/t/") {
+                    if let Some((presented, tail)) = rest.split_once('/') {
+                        if crate::token::token_matches(presented, token) {
+                            let query = pq.query().map(|q| format!("?{q}")).unwrap_or_default();
+                            if let Ok(uri) = format!("/{tail}{query}").parse() {
+                                parts.uri = uri;
+                                path_ok = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let is_tunnel_inner =
+            parts.method.as_str() != "CONNECT" && parts.uri.authority().is_none() && !path_ok;
+        let tunnel_ok = is_tunnel_inner && {
+            let mut map = self
+                .authed_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, seen| seen.elapsed() < std::time::Duration::from_secs(600));
+            match map.get_mut(&ctx.client_addr) {
+                Some(seen) => {
+                    *seen = std::time::Instant::now();
+                    true
+                }
+                None => false,
+            }
+        };
+        let ok = header_ok || path_ok || tunnel_ok;
+        if ok && (parts.method.as_str() == "CONNECT" || parts.uri.authority().is_some()) {
+            self.authed_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(ctx.client_addr, std::time::Instant::now());
+        }
+        // The token must never reach the upstream server or
+        // the recording fingerprint (a fresh token next run
+        // would otherwise break replay matching).
+        parts.headers.remove("proxy-authorization");
+        parts.headers.remove("x-matd-token");
+        ok
+    }
+
     fn begin_request(&mut self, effect: EffectRequest) {
         debug_assert!(
             self.pending.is_none(),
@@ -451,12 +592,24 @@ impl ProxyHandler {
 }
 
 impl HttpHandler for ProxyHandler {
-    async fn handle_request(
-        &mut self,
-        _ctx: &HttpContext,
-        req: Request<Body>,
-    ) -> RequestOrResponse {
+    async fn handle_request(&mut self, ctx: &HttpContext, req: Request<Body>) -> RequestOrResponse {
         let (mut parts, body) = req.into_parts();
+        if !self.check_auth(ctx, &mut parts) {
+            let denied = Response::builder()
+                .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+                .header("proxy-authenticate", "Basic realm=\"matd\"")
+                .header("x-matd-source", "proxy-auth-required")
+                .body(Body::from(
+                    "MATD: proxy token required (use the proxy URL printed by matd)",
+                ))
+                .unwrap_or_else(|_| {
+                    Response::builder()
+                        .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+                        .body(Body::empty())
+                        .unwrap()
+                });
+            return RequestOrResponse::Response(denied);
+        }
         let bytes = match collect_body(body).await {
             CollectOutcome::Complete(bytes) => bytes,
             CollectOutcome::TooLarge => {
@@ -527,8 +680,11 @@ impl HttpHandler for ProxyHandler {
             class: {
                 // Override can upgrade (GET+DELETE) but never
                 // downgrade (POST+GET stays dangerous).
-                let real = classify_http_target(parts.method.as_str(), &bound_target, has_idempotency_key);
-                let over = parts.headers.get("x-http-method-override")
+                let real =
+                    classify_http_target(parts.method.as_str(), &bound_target, has_idempotency_key);
+                let over = parts
+                    .headers
+                    .get("x-http-method-override")
                     .or_else(|| parts.headers.get("x-method-override"))
                     .or_else(|| parts.headers.get("x-original-method"))
                     .and_then(|v| v.to_str().ok())
@@ -884,6 +1040,7 @@ pub struct ProxyConfig {
     pub ca_cert: PathBuf,
     pub ca_key: PathBuf,
     pub shield: bool,
+    pub auth_token: Option<String>,
 }
 
 /// Run the intercepting proxy until Ctrl-C. The caller owns the
@@ -895,6 +1052,7 @@ pub async fn run_proxy(
     let ca = load_or_create_ca(&config.ca_cert, &config.ca_key)?;
     let mut handler = ProxyHandler::new(session, config.mode, &config.agent);
     handler.shield = config.shield;
+    handler.auth_token = config.auth_token.clone();
 
     // Optional extra upstream root (enterprise/private CA, or a local
     // test CA). It is ADDED to the public webpki roots, never a

@@ -33,6 +33,7 @@ pub mod shield;
 pub mod snapshot;
 pub mod storage;
 pub mod taint;
+pub mod token;
 pub mod txsandbox;
 pub mod update;
 pub mod vclock;

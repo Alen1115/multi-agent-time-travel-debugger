@@ -18,9 +18,11 @@ pub fn classify_tool(name: &str) -> EffectClass {
     for (i, ch) in chars.iter().enumerate() {
         let ch = *ch;
         if ch.is_ascii_alphanumeric() {
-            let next_lower = chars.get(i+1).is_some_and(|n| n.is_ascii_lowercase());
+            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
             if ch.is_ascii_uppercase()
-                && current.chars().last().is_some_and(|c| c.is_ascii_lowercase() || (c.is_ascii_uppercase() && next_lower))
+                && current.chars().last().is_some_and(|c| {
+                    c.is_ascii_lowercase() || (c.is_ascii_uppercase() && next_lower)
+                })
             {
                 segments.push(current.to_lowercase());
                 current = String::new();
@@ -111,7 +113,11 @@ pub fn classify_tool(name: &str) -> EffectClass {
         "add",
         "append",
     ];
-    if segments.iter().any(|s| DANGEROUS.contains(&s.as_str())) {
+    if segments.iter().any(|s| DANGEROUS.contains(&s.as_str()))
+        || segments
+            .iter()
+            .any(|s| crate::effects::segment_has_glued_dangerous(s, DANGEROUS))
+    {
         EffectClass::Dangerous
     } else if segments
         .first()
@@ -201,6 +207,18 @@ impl McpRelay {
         }
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let id = message.get("id").cloned();
+        if method.is_empty()
+            && id.is_some()
+            && (message.get("result").is_some() || message.get("error").is_some())
+        {
+            // The agent answering a server-initiated request
+            // (sampling, elicitation, roots). Forward it and
+            // expect no reply; treating it as a request made
+            // the relay wait for a response that never comes
+            // and misalign every following message.
+            let _ = forward(message);
+            return None;
+        }
         // A message with no "id" member is a notification: it
         // must never be answered, even when replay blocks it.
         // (An explicit "id": null is a request and is answered.)
@@ -369,4 +387,20 @@ impl McpRelay {
             }
         }
     }
+}
+
+/// True when `message` is the JSON-RPC response to request
+/// `id` (matching id plus a result or error member).
+pub fn is_response_for(message: &Value, id: &Value) -> bool {
+    message.get("id") == Some(id)
+        && message.get("method").is_none()
+        && (message.get("result").is_some() || message.get("error").is_some())
+}
+
+/// True for server-initiated notifications/requests that may
+/// arrive while waiting for a response (progress, logging,
+/// sampling/createMessage, ...). They belong to the agent,
+/// not in the response slot.
+pub fn is_server_message(message: &Value) -> bool {
+    message.get("method").and_then(Value::as_str).is_some()
 }

@@ -228,8 +228,19 @@ pub fn run_update() {
             std::process::exit(1);
         }
     };
-    let tmp = exe.with_extension("new");
-    let old = exe.with_extension("old");
+    // Unique sibling names: fixed matd.new/matd.old deleted a
+    // user's pre-existing matd.old and let concurrent updates
+    // clobber each other.
+    let stamp = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp = exe.with_extension(format!("new-{stamp}"));
+    let old = exe.with_extension(format!("old-{stamp}"));
     let write_tmp = (|| -> std::io::Result<()> {
         // create_new after removing any stale file: never write
         // through a pre-planted symlink at the temp path.
@@ -243,7 +254,12 @@ pub fn run_update() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+            // Preserve the current exe's mode (a 0700 install
+            // must not become world-executable after update).
+            let mode = std::fs::metadata(&exe)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o755);
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
         }
         Ok(())
     })();

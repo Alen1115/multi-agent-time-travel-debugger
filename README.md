@@ -94,6 +94,13 @@ environment, and records everything. No code changes, no
 framework switch — LangGraph, CrewAI, AutoGen, Claude Code,
 or a hand-written script all work unchanged.
 
+Every local server MATD starts (proxy, timeline UI, OTel
+receiver) requires a fresh per-run token, printed only in the
+URL/instructions for you: other local processes and websites
+cannot read replayed responses, read your timeline, or poison
+a recording just by connecting to 127.0.0.1. `matd run`
+injects the token into the wrapped child automatically.
+
 Agent identity is inferred automatically from each system
 prompt (or an optional `X-Agent-Name` header), so parallel
 agents land in separate swimlanes with zero code changes.
@@ -101,7 +108,9 @@ OpenTelemetry-instrumented frameworks can stream spans in:
 
 ```sh
 matd otel --port 4318
-OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 python my_agents.py
+# copy the OTEL_EXPORTER_OTLP_ENDPOINT + OTEL_EXPORTER_OTLP_HEADERS
+# line matd prints (it carries a per-run token), then:
+python my_agents.py
 ```
 
 Fixed a prompt in the timeline? Locate it in your code and
@@ -128,11 +137,12 @@ stops the timeline page (your recording file is already saved).
 ```sh
 # 1. Record: start the proxy, point your agent at it, run it.
 matd proxy --mode record --capsule session.matd --port 8080
-#    HTTPS_PROXY=http://127.0.0.1:8080 SSL_CERT_FILE=matd-ca.pem <your agent>
+#    copy the HTTPS_PROXY=http://matd:<token>@127.0.0.1:8080 line
+#    matd prints (per-run token), plus SSL_CERT_FILE=matd-ca.pem
 
 # 2. Look at what happened: causal timeline in your browser.
 matd ui --capsule session.matd
-#    open http://127.0.0.1:1421/
+#    open the http://127.0.0.1:1421/?token=... URL matd prints
 
 # 3. Replay after changing a prompt: recorded charges/messages
 #    answer from tape; a changed dangerous request breakpoints
@@ -466,20 +476,20 @@ needs the caller to use the scheduler timeout/abandon path.
 ## Run
 
 ```sh
-cargo test            # 146 tests: core, capsule, MCP, proxy, red-team,
+cargo test            # 156 tests: core, capsule, MCP, proxy, red-team,
                       # scheduler, copy-on-write
 cargo run             # tiny demo: causal read pinning + replayed charge
 
 # Timeline UI over a sample capsule
 cargo run -- demo-capsule demo.matd
 cd ui && npm install && npm run build && cd ..
-cargo run -- ui --capsule demo.matd        # http://127.0.0.1:1421/
+cargo run -- ui --capsule demo.matd        # open the ?token= URL it prints
 
 # Record / replay real traffic. Point your agent's HTTP client at
 # the proxy and trust the local CA it generates next to the capsule
 # (matd-ca.pem; never share matd-ca-key.pem):
 cargo run -- proxy --mode record --capsule session.matd --port 8080
-#   HTTPS_PROXY=http://127.0.0.1:8080 SSL_CERT_FILE=matd-ca.pem <your agent>
+#   HTTPS_PROXY=http://matd:<token>@127.0.0.1:8080 (token printed by matd) SSL_CERT_FILE=matd-ca.pem <your agent>
 cargo run -- proxy --mode replay --capsule session.matd --port 8080
 cargo run -- inspect session.matd
 

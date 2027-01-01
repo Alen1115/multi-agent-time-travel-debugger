@@ -22,7 +22,7 @@ fn pin_comments(pins: &PinSet, prefix: &str) -> String {
                 .describe()
                 .chars()
                 .map(|ch| {
-                    if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+                    if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}') {
                         ' '
                     } else {
                         ch

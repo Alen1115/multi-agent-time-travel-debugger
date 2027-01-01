@@ -180,6 +180,124 @@ fn canonicalize_inner(value: &Value, top_level: bool) -> Value {
     }
 }
 
+/// Detect a dangerous verb glued to another word with no
+/// separator or camelCase hump: "chargecard", "deleteuser",
+/// "paynow", "getchargecard". Segment matching alone misses
+/// these, and a read-only classification means replay executes
+/// the request live. The verb must sit at a word edge next to
+/// a known noun/adverb, or after a read verb, so innocent
+/// words that merely contain a verb ("payload", "paycheck",
+/// "address", "settings", "poster", "locker") stay clean.
+pub fn segment_has_glued_dangerous(segment: &str, dangerous_words: &[&str]) -> bool {
+    const NOUNS: &[&str] = &[
+        "card",
+        "now",
+        "user",
+        "users",
+        "account",
+        "accounts",
+        "order",
+        "orders",
+        "email",
+        "mail",
+        "message",
+        "messages",
+        "file",
+        "files",
+        "data",
+        "record",
+        "records",
+        "item",
+        "items",
+        "product",
+        "products",
+        "customer",
+        "customers",
+        "subscription",
+        "subscriptions",
+        "payment",
+        "payments",
+        "invoice",
+        "invoices",
+        "money",
+        "funds",
+        "all",
+        "by",
+        "id",
+        "info",
+        "details",
+        "status",
+        "list",
+        "channel",
+        "group",
+        "team",
+        "member",
+        "members",
+        "token",
+        "key",
+        "password",
+        "session",
+        "cache",
+        "table",
+        "database",
+        "row",
+        "rows",
+        "entry",
+        "entries",
+        "post",
+        "comment",
+        "ticket",
+    ];
+    const READ_VERBS: &[&str] = &[
+        "read", "get", "list", "search", "fetch", "query", "view", "describe", "check", "find",
+        "show", "inspect", "load",
+    ];
+    const SAFE_SEGMENTS: &[&str] = &[
+        "payload",
+        "paycheck",
+        "postcard",
+        "address",
+        "settings",
+        "poster",
+        "locker",
+        "bookstore",
+        "signage",
+        "droplet",
+        "clearance",
+        "recharge",
+        "discharge",
+    ];
+    if SAFE_SEGMENTS.contains(&segment) {
+        return false;
+    }
+    dangerous_words.iter().any(|word| {
+        if segment.len() <= word.len() {
+            return false;
+        }
+        // Verb first: chargecard, deleteuser, paynow, sendemail.
+        if let Some(rest) = segment.strip_prefix(word) {
+            if NOUNS.contains(&rest) {
+                return true;
+            }
+        }
+        // Verb last after a read verb or noun: getcharge,
+        // cardcharge. A bare suffix after an unknown prefix
+        // ("recharge", "discharge") is not flagged.
+        if let Some(prefix) = segment.strip_suffix(word) {
+            if READ_VERBS.contains(&prefix) || NOUNS.contains(&prefix) {
+                return true;
+            }
+        }
+        // Read verb laundering a glued action in the middle:
+        // getchargecard, readdeletefile.
+        READ_VERBS.iter().any(|read| {
+            segment
+                .strip_prefix(read)
+                .is_some_and(|rest| rest.starts_with(word))
+        })
+    })
+}
+
 /// Normalize a target so the same request written two ways hashes
 /// the same: query parameters sorted. Without this, `?a=1&b=2` vs
 /// `?b=2&a=1` breakpoint-spams replay even though nothing changed.
@@ -191,7 +309,10 @@ pub fn normalize_percent(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(value) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("zz"), 16) {
+            if let Ok(value) = u8::from_str_radix(
+                std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("zz"),
+                16,
+            ) {
                 let ch = value as char;
                 if ch.is_ascii_alphanumeric() || "-._~".contains(ch) {
                     out.push(ch);

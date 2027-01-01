@@ -25,7 +25,7 @@ fn main() {
         .collect();
     match args.get(1).map(String::as_str) {
         Some("mcp-relay") => run_mcp_relay(&args[2..]),
-        Some("fake-mcp-server") => run_fake_mcp_server(),
+        Some("fake-mcp-server") if args.len() == 2 => run_fake_mcp_server(),
         Some("proxy") => run_proxy_cli(&args[2..]),
         Some("fake-http-server") => run_fake_http_server(&args[2..]),
         Some("inspect") => run_inspect(&args[2..]),
@@ -46,7 +46,7 @@ fn main() {
         Some("shield") => run_shield(&args[2..]),
         Some("export-dpo") => run_export_dpo(&args[2..]),
         Some("run") => run_wrap(&args[2..]),
-        Some("resume") => run_resume(),
+        Some("resume") if args.len() == 2 => run_resume(),
         Some("otel") => run_otel(&args[2..]),
         Some("patch") => run_patch(&args[2..]),
         Some("restore") => run_restore(&args[2..]),
@@ -56,9 +56,12 @@ fn main() {
         Some("version" | "--version" | "-V") if args.len() == 2 => {
             println!("matd {}", matd::update::VERSION)
         }
-        Some("help" | "--help" | "-h") => print_help(),
+        Some("help" | "--help" | "-h") if args.len() == 2 => print_help(),
         None => run_default(),
-        Some(command @ ("demo" | "update" | "version" | "--version" | "-V")) => {
+        Some(
+            command @ ("demo" | "update" | "version" | "--version" | "-V" | "resume" | "help"
+            | "--help" | "-h" | "fake-mcp-server"),
+        ) => {
             eprintln!("usage: matd {command} (takes no arguments)");
             std::process::exit(2);
         }
@@ -144,7 +147,7 @@ fn run_resume() {
     let progress = matd::progress::load();
     match progress.last_capsule {
         Some(capsule) if std::path::Path::new(&capsule).exists() => {
-            println!("Resuming last recording: {capsule}");
+            println!("Resuming last recording: {}", sanitize_terminal(&capsule));
             run_ui(&["--capsule".to_string(), capsule]);
         }
         _ => {
@@ -157,9 +160,9 @@ fn run_resume() {
 fn run_default() {
     let progress = matd::progress::load();
     if let Some(capsule) = &progress.last_capsule {
-        println!("Last time: {capsule}");
+        println!("Last time: {}", sanitize_terminal(capsule));
         if let Some(cmd) = &progress.last_command {
-            println!("Last command: {cmd}");
+            println!("Last command: {}", sanitize_terminal(cmd));
         }
         println!("Resume: matd resume  (or matd ui to view it)");
         println!();
@@ -257,6 +260,17 @@ fn run_diff(args: &[String]) {
 
 /// `matd pin <capsule> <step> [note]` — lock a downstream node
 /// as expected behavior in `.matd/pins.json`.
+/// A corrupt pins file must fail loudly: treating it as "no
+/// pins" silently disarms the CI regression gate (assert
+/// exits 0) and lets `pin` overwrite every existing pin.
+fn load_pins_or_exit(workspace: &std::path::Path) -> matd::pins::PinSet {
+    matd::pins::PinSet::load(workspace).unwrap_or_else(|e| {
+        eprintln!("failed to load pins (.matd/pins.json): {e}");
+        eprintln!("fix or remove the file; refusing to pretend there are no pins");
+        std::process::exit(1);
+    })
+}
+
 fn run_pin(args: &[String]) {
     let (Some(capsule), Some(step)) = (
         args.first(),
@@ -278,7 +292,7 @@ fn run_pin(args: &[String]) {
     };
     let note = args[2..].join(" ");
     let workspace = PathBuf::from(".");
-    let mut pins = matd::pins::PinSet::load(&workspace).unwrap_or_default();
+    let mut pins = load_pins_or_exit(&workspace);
     let pin = matd::pins::Pin::from_event(event, &note);
     println!("pinned: {}", sanitize_terminal(&pin.describe()));
     pins.add(pin);
@@ -292,7 +306,7 @@ fn run_pins(args: &[String]) {
     if !args.is_empty() {
         usage_exit("matd pins");
     }
-    let pins = matd::pins::PinSet::load(&PathBuf::from(".")).unwrap_or_default();
+    let pins = load_pins_or_exit(&PathBuf::from("."));
     if pins.pins.is_empty() {
         println!("no pins yet: matd pin <capsule> <step>");
         return;
@@ -316,7 +330,7 @@ fn run_assert(args: &[String]) {
         eprintln!("failed to load capsule: {e}");
         std::process::exit(1);
     });
-    let pins = matd::pins::PinSet::load(&PathBuf::from(".")).unwrap_or_default();
+    let pins = load_pins_or_exit(&PathBuf::from("."));
     if pins.pins.is_empty() {
         println!("no pins to assert");
         return;
@@ -669,7 +683,7 @@ fn run_export_test(args: &[String]) {
         eprintln!("failed to load capsule: {e}");
         std::process::exit(1);
     });
-    let pins = matd::pins::PinSet::load(&PathBuf::from(".")).unwrap_or_default();
+    let pins = load_pins_or_exit(&PathBuf::from("."));
     let code = match format.as_str() {
         "pytest" => matd::exporter::export_pytest(&session, &pins, &capsule),
         "vitest" => matd::exporter::export_vitest(&session, &pins, &capsule),
@@ -786,7 +800,18 @@ fn run_dream(args: &[String]) {
         eprintln!("failed to load capsule: {e}");
         std::process::exit(1);
     });
-    let pins = matd::pins::PinSet::load(&PathBuf::from(".")).unwrap_or_default();
+    if variants == 0 {
+        eprintln!("--variants must be at least 1");
+        std::process::exit(2);
+    }
+    if at >= session.dag.events().len() {
+        eprintln!(
+            "step {at} does not exist ({} steps)",
+            session.dag.events().len()
+        );
+        std::process::exit(2);
+    }
+    let pins = load_pins_or_exit(&PathBuf::from("."));
     let base_prompt = session
         .dag
         .events()
@@ -1032,6 +1057,10 @@ fn run_wrap(args: &[String]) {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| PathBuf::from("."));
     let ca_cert = base_dir.join("matd-ca.pem");
+    // Per-run token: only the wrapped child (via env) can use
+    // this proxy; other local processes cannot read replayed
+    // responses or poison the recording.
+    let proxy_token = matd::token::token_from_env_or_generate("MATD_PROXY_TOKEN");
     let config = matd::proxy::ProxyConfig {
         addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         mode,
@@ -1039,6 +1068,7 @@ fn run_wrap(args: &[String]) {
         ca_cert: ca_cert.clone(),
         ca_key: base_dir.join("matd-ca-key.pem"),
         shield,
+        auth_token: Some(proxy_token.clone()),
     };
     let proxy_session = session.clone();
     std::thread::spawn(move || {
@@ -1069,7 +1099,10 @@ fn run_wrap(args: &[String]) {
         mode,
         capsule.display()
     );
-    let proxy_url = format!("http://127.0.0.1:{port}");
+    let proxy_url = format!("http://matd:{proxy_token}@127.0.0.1:{port}");
+    // SDK base-URL mode cannot send proxy auth; the token
+    // rides in the path and the proxy strips it.
+    let base_url = format!("http://127.0.0.1:{port}/t/{proxy_token}");
     let mut child = Command::new(&command[0]);
     child.args(&command[1..]);
     for (key, value) in frozen.env_pairs() {
@@ -1080,8 +1113,8 @@ fn run_wrap(args: &[String]) {
         .env("HTTP_PROXY", &proxy_url)
         .env("https_proxy", &proxy_url)
         .env("http_proxy", &proxy_url)
-        .env("OPENAI_BASE_URL", format!("{proxy_url}/v1"))
-        .env("ANTHROPIC_BASE_URL", &proxy_url)
+        .env("OPENAI_BASE_URL", format!("{base_url}/openai/v1"))
+        .env("ANTHROPIC_BASE_URL", format!("{base_url}/anthropic"))
         .env("SSL_CERT_FILE", &ca_cert)
         // Python requests/urllib3 honor these, not SSL_CERT_FILE.
         .env("REQUESTS_CA_BUNDLE", &ca_cert)
@@ -1174,15 +1207,18 @@ fn run_otel(args: &[String]) {
         eprintln!("cannot bind 127.0.0.1:{port}: {e}");
         std::process::exit(1);
     });
+    let otel_token =
+        std::sync::Arc::new(matd::token::token_from_env_or_generate("MATD_OTEL_TOKEN"));
     eprintln!(
-        "MATD OTel receiver on 127.0.0.1:{port} (OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:{port})"
+        "MATD OTel receiver on 127.0.0.1:{port} (OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:{port} OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20{otel_token})"
     );
     let session = std::sync::Arc::new(std::sync::Mutex::new(Session::default()));
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let session = session.clone();
         let capsule = capsule.clone();
-        std::thread::spawn(move || handle_otel_connection(stream, session, capsule));
+        let otel_token = otel_token.clone();
+        std::thread::spawn(move || handle_otel_connection(stream, session, capsule, &otel_token));
     }
 }
 
@@ -1205,6 +1241,7 @@ fn handle_otel_connection(
     mut stream: std::net::TcpStream,
     session: std::sync::Arc<std::sync::Mutex<Session>>,
     capsule: PathBuf,
+    token: &str,
 ) {
     const MAX_BODY: usize = 16 * 1024 * 1024;
     let respond = |stream: &mut std::net::TcpStream, status: &str| {
@@ -1248,6 +1285,18 @@ fn handle_otel_connection(
         .to_ascii_lowercase();
     if !host_is_loopback(&headers) || media_type != "application/json" {
         respond(&mut stream, "403 Forbidden");
+        return;
+    }
+    // Loopback is not authentication: without the per-run
+    // token any local process could poison the capsule.
+    let presented = header_value(&headers, "authorization")
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .or_else(|| header_value(&headers, "x-matd-token"));
+    if !presented.is_some_and(|v| matd::token::token_matches(v.trim(), token)) {
+        respond(&mut stream, "401 Unauthorized");
         return;
     }
     if header_value(&headers, "expect")
@@ -1629,14 +1678,43 @@ fn run_mcp_relay(args: &[String]) {
         let mut forward = |msg: &Value| -> Option<Value> {
             writeln!(child_stdin, "{}", serde_json::to_string(msg).unwrap()).ok()?;
             child_stdin.flush().ok()?;
-            msg.get("id")?; // notification: no response expected
-            let mut response_line = String::new();
-            child_stdout
-                .by_ref()
-                .take(MAX_LINE)
-                .read_line(&mut response_line)
-                .ok()?;
-            serde_json::from_str(response_line.trim()).ok()
+            let id = msg.get("id")?.clone(); // notification: no response expected
+                                             // Agent answering a server-initiated request has
+                                             // no method: nothing to wait for.
+            msg.get("method")?;
+            // The server may emit notifications (progress,
+            // logging) or its own requests (sampling) before
+            // the response. Reading exactly one line consumed
+            // the notification as the "response" and left the
+            // real response to poison the next request. Skip
+            // server messages to the agent until the response
+            // with the matching id arrives (bounded).
+            for _ in 0..1000 {
+                let mut response_line = String::new();
+                let read = child_stdout
+                    .by_ref()
+                    .take(MAX_LINE)
+                    .read_line(&mut response_line)
+                    .ok()?;
+                if read == 0 {
+                    return None;
+                }
+                let parsed: Value = match serde_json::from_str(response_line.trim()) {
+                    Ok(parsed) => parsed,
+                    Err(_) => continue,
+                };
+                if matd::mcp::is_response_for(&parsed, &id) {
+                    return Some(parsed);
+                }
+                if matd::mcp::is_server_message(&parsed) {
+                    let _ = writeln!(stdout, "{}", serde_json::to_string(&parsed).unwrap());
+                    let _ = stdout.flush();
+                    continue;
+                }
+                // Stray response with a foreign id: drop it
+                // rather than misaligning the next request.
+            }
+            None
         };
         // Local-state time travel: before a tool that can mutate
         // the workspace runs, capture a CAS snapshot so this exact
@@ -1804,6 +1882,7 @@ fn run_proxy_cli(args: &[String]) {
         .as_ref()
         .and_then(|path| path.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
+    let proxy_token = matd::token::token_from_env_or_generate("MATD_PROXY_TOKEN");
     let config = matd::proxy::ProxyConfig {
         addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         mode,
@@ -1811,11 +1890,15 @@ fn run_proxy_cli(args: &[String]) {
         ca_cert: base_dir.join("matd-ca.pem"),
         ca_key: base_dir.join("matd-ca-key.pem"),
         shield,
+        auth_token: Some(proxy_token.clone()),
     };
     eprintln!(
         "MATD proxy listening on 127.0.0.1:{port} ({:?} mode). CA certificate: {}",
         mode,
         config.ca_cert.display()
+    );
+    eprintln!(
+        "Point your agent at: HTTPS_PROXY=http://matd:{proxy_token}@127.0.0.1:{port} (token required; other local processes are refused)"
     );
     let runtime = tokio::runtime::Runtime::new().unwrap();
     if let Err(e) = runtime.block_on(matd::proxy::run_proxy(config, session.clone())) {
@@ -2188,7 +2271,12 @@ fn run_ui(args: &[String]) {
         eprintln!("cannot listen on 127.0.0.1:{port}: {e}");
         std::process::exit(1);
     });
-    println!("MATD timeline UI: http://127.0.0.1:{port}/  (Ctrl-C to stop)");
+    // Per-run token: the session JSON is the whole recording;
+    // loopback alone would let any local process (or a website
+    // via rebinding) read it. The printed URL carries the
+    // token once, then an HttpOnly cookie carries it.
+    let ui_token = std::sync::Arc::new(matd::token::token_from_env_or_generate("MATD_UI_TOKEN"));
+    println!("MATD timeline UI: http://127.0.0.1:{port}/?token={ui_token}  (Ctrl-C to stop)");
     let session_json = std::sync::Arc::new(session_json);
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -2197,6 +2285,7 @@ fn run_ui(args: &[String]) {
         };
         // One slow client must not block everyone else.
         let session_json = std::sync::Arc::clone(&session_json);
+        let ui_token = std::sync::Arc::clone(&ui_token);
         let dist = dist.clone();
         std::thread::spawn(move || {
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
@@ -2230,6 +2319,39 @@ fn run_ui(args: &[String]) {
             let method = parts.next().unwrap_or("");
             let raw_path = parts.next().unwrap_or("/");
             let head_only = method == "HEAD";
+            let query = raw_path.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let query_token = query.split('&').find_map(|pair| {
+                pair.split_once('=')
+                    .filter(|(key, _)| *key == "token")
+                    .map(|(_, value)| value)
+            });
+            let cookie_token = headers.lines().find_map(|line| {
+                let (key, cookies) = line.split_once(':')?;
+                if !key.trim().eq_ignore_ascii_case("cookie") {
+                    return None;
+                }
+                cookies.split(';').find_map(|pair| {
+                    pair.trim()
+                        .split_once('=')
+                        .filter(|(name, _)| *name == "matd_token")
+                        .map(|(_, value)| value)
+                })
+            });
+            let authed = query_token.is_some_and(|v| matd::token::token_matches(v, &ui_token))
+                || cookie_token.is_some_and(|v| matd::token::token_matches(v, &ui_token));
+            if !authed {
+                let body =
+                    b"MATD: open the URL printed by `matd ui` (it contains the access token)";
+                let header = format!(
+                    "HTTP/1.1 401 Unauthorized\r\ncontent-type: text/plain\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                if !head_only {
+                    let _ = stream.write_all(body);
+                }
+                return;
+            }
             let (status, content_type, body): (&str, &str, Vec<u8>) =
                 if method != "GET" && !head_only {
                     (
@@ -2257,7 +2379,7 @@ fn run_ui(args: &[String]) {
                     }
                 };
             let header = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nx-content-type-options: nosniff\r\ncache-control: no-store\r\nconnection: close\r\n\r\n",
+                "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nx-content-type-options: nosniff\r\ncache-control: no-store\r\nset-cookie: matd_token={ui_token}; HttpOnly; SameSite=Strict; Path=/\r\nconnection: close\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(header.as_bytes());
@@ -2371,10 +2493,22 @@ fn run_import_events(args: &[String]) {
         Session::default()
     };
     let offset = session.dag.len() as u64;
-    let text = std::fs::read_to_string(&events_path).unwrap_or_else(|e| {
-        eprintln!("failed to read {}: {e}", events_path.display());
-        std::process::exit(1);
-    });
+    let text = {
+        let mut buf = String::new();
+        let read = std::fs::File::open(&events_path)
+            .and_then(|file| file.take(64 * 1024 * 1024 + 1).read_to_string(&mut buf));
+        match read {
+            Ok(_) if buf.len() <= 64 * 1024 * 1024 => buf,
+            Ok(_) => {
+                eprintln!("events file too large (64MB cap)");
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("failed to read {}: {e}", events_path.display());
+                std::process::exit(1);
+            }
+        }
+    };
     let mut imported = 0usize;
     for line in text.lines() {
         if line.trim().is_empty() {
@@ -2384,6 +2518,10 @@ fn run_import_events(args: &[String]) {
             eprintln!("invalid JSON in events file: {e}");
             std::process::exit(1);
         });
+        if !record.is_object() {
+            eprintln!("invalid event record (expected a JSON object per line)");
+            std::process::exit(1);
+        }
         let agent_owned: String = sanitize_terminal(record["agent"].as_str().unwrap_or("agent"))
             .chars()
             .take(128)

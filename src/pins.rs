@@ -18,10 +18,14 @@ pub struct Pin {
     pub agent: String,
     pub kind: String,
     /// Payload subset that must still match (empty = any).
-    #[serde(default)]
+    #[serde(default = "empty_object")]
     pub payload_subset: Value,
     #[serde(default)]
     pub note: String,
+}
+
+fn empty_object() -> Value {
+    Value::Object(Default::default())
 }
 
 impl Pin {
@@ -55,6 +59,9 @@ fn subset_matches(expected: &Value, actual: &Value) -> bool {
         // (and the serde default when the field is omitted); it
         // must match non-object payloads too, not only objects.
         (Value::Object(expected), _) if expected.is_empty() => true,
+        // Legacy/hand-written pins that omitted the subset
+        // deserialized as Null: that means "any payload".
+        (Value::Null, _) => true,
         (Value::Object(expected), Value::Object(actual)) => expected.iter().all(|(key, value)| {
             actual
                 .get(key)

@@ -44,7 +44,18 @@ impl RedLine {
             },
             RedLine {
                 name: "large-transfer".into(),
-                patterns: vec!["transfer".into(), "charge".into(), "payout".into(), "pay".into(), "send money".into(), "send_money".into(), "wire".into(), "debit".into(), "withdraw".into(), "payment".into()],
+                patterns: vec![
+                    "transfer".into(),
+                    "charge".into(),
+                    "payout".into(),
+                    "pay".into(),
+                    "send money".into(),
+                    "send_money".into(),
+                    "wire".into(),
+                    "debit".into(),
+                    "withdraw".into(),
+                    "payment".into(),
+                ],
                 max_amount: Some(1000.0),
             },
         ]
@@ -76,23 +87,23 @@ fn parse_amount_str(text: &str) -> Option<f64> {
         .chars()
         .filter(|ch| !matches!(ch, '$' | '€' | '£' | '¥' | ',' | '_' | ' ' | '\t'))
         .collect();
-    // Strip a leading/trailing 3-letter currency code.
+    // Strip a leading/trailing 3-letter currency code. Char-
+    // based, not byte slices: "éab" panicked the old code on a
+    // non-char-boundary slice (a DoS in the proxy path).
     for _ in 0..2 {
-        let upper = cleaned.to_uppercase();
-        if upper.len() > 3
-            && upper.is_char_boundary(3)
-            && upper[..3].chars().all(|ch| ch.is_ascii_alphabetic())
-            && upper[3..].starts_with(|ch: char| ch.is_ascii_digit() || ch == '-' || ch == '+')
-            && cleaned.is_char_boundary(3)
+        let chars: Vec<char> = cleaned.chars().collect();
+        if chars.len() > 3
+            && chars[..3].iter().all(|ch| ch.is_ascii_alphabetic())
+            && (chars[3].is_ascii_digit() || chars[3] == '-' || chars[3] == '+')
         {
-            cleaned = cleaned[3..].to_string();
-        } else if upper.len() > 3
-            && upper[upper.len() - 3..]
-                .chars()
+            cleaned = chars[3..].iter().collect();
+        } else if chars.len() > 3
+            && chars[chars.len() - 3..]
+                .iter()
                 .all(|ch| ch.is_ascii_alphabetic())
-            && upper[..upper.len() - 3].ends_with(|ch: char| ch.is_ascii_digit() || ch == '.')
+            && (chars[chars.len() - 4].is_ascii_digit() || chars[chars.len() - 4] == '.')
         {
-            cleaned.truncate(cleaned.len() - 3);
+            cleaned = chars[..chars.len() - 3].iter().collect();
         } else {
             break;
         }
@@ -107,12 +118,25 @@ fn parse_amount_str(text: &str) -> Option<f64> {
 /// numeric strings). Used under an amount-like key, where the
 /// value may be nested: {"amount": {"value": 5000}}.
 fn max_number_in(value: &Value, depth: usize) -> Option<f64> {
-    if depth > 64 {
-        return None;
+    if depth > 128 {
+        // Fail closed: nesting past inspection depth reads as
+        // an unbounded amount, not as no amount.
+        return Some(f64::INFINITY);
     }
     match value {
         Value::Number(number) => number.as_f64().filter(|n| n.is_finite()).map(f64::abs),
-        Value::String(text) => parse_amount_str(text).map(f64::abs),
+        Value::String(text) => parse_amount_str(text).map(f64::abs).or_else(|| {
+            // Stringified JSON (OpenAI function-call arguments
+            // are a JSON string): look inside it.
+            let trimmed = text.trim();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .and_then(|inner| max_number_in(&inner, depth + 1))
+            } else {
+                None
+            }
+        }),
         Value::Array(items) => items
             .iter()
             .filter_map(|item| max_number_in(item, depth + 1))
@@ -149,8 +173,8 @@ fn normalized_key(key: &str) -> String {
 /// for a human instead of sailing under the ceiling.
 fn amount_in(value: &Value) -> Option<f64> {
     fn walk(value: &Value, depth: usize) -> Option<f64> {
-        if depth > 64 {
-            return None;
+        if depth > 128 {
+            return Some(f64::INFINITY);
         }
         match value {
             Value::Object(map) => {
@@ -163,7 +187,8 @@ fn amount_in(value: &Value) -> Option<f64> {
                 for (key, child) in map {
                     let key = normalized_key(key);
                     // Stripe-style minor units: 200000 cents = $2000.
-                    if key.ends_with("cents") || key == "centamount" {
+                    if key.ends_with("cents") || key == "centamount" || key.ends_with("minorunits")
+                    {
                         consider(max_number_in(child, depth + 1).map(|cents| cents / 100.0));
                     } else if matches!(
                         key.as_str(),
@@ -177,6 +202,9 @@ fn amount_in(value: &Value) -> Option<f64> {
                             | "sum"
                             | "payment"
                             | "subtotal"
+                            | "dollars"
+                            | "fee"
+                            | "balance"
                     ) || key.contains("amount")
                         || key.ends_with("total")
                         || key.starts_with("price")
@@ -197,6 +225,16 @@ fn amount_in(value: &Value) -> Option<f64> {
                 .fold(None, |best: Option<f64>, amount| {
                     Some(best.map_or(amount, |b| b.max(amount)))
                 }),
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                    serde_json::from_str::<Value>(trimmed)
+                        .ok()
+                        .and_then(|inner| walk(&inner, depth + 1))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
