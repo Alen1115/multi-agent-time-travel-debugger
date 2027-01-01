@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: Alen1115.MATD
+PackageVersion: 0.1.2
+InstallerType: portable
+Commands:
+  - matd
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Alen1115/multi-agent-time-travel-debugger/releases/download/v0.1.2/matd-windows-x86_64.exe
+    InstallerSha256: 3FD49B6BA446708823DB869D47F471DFDBFD0CFF8122DA82D2BDFFF0F4C71E4F
+ManifestType: installer
+ManifestVersion: 1.6.0

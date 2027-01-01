@@ -112,6 +112,17 @@ class LangGraphCallbackHandler:
     State values come from chain inputs/outputs when they are dicts.
     """
 
+    # Attributes langchain-core's callback manager reads on every
+    # handler (found by the real LangGraph test, 2027-01-01).
+    raise_error = False
+    run_inline = True
+    ignore_llm = False
+    ignore_chain = False
+    ignore_agent = False
+    ignore_retriever = False
+    ignore_chat_model = False
+    ignore_custom_event = False
+
     def __init__(self, tracer: Tracer, agent: str):
         self.tracer = tracer
         self.agent = agent
