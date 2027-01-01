@@ -259,3 +259,135 @@ fn is_write(sql: &str) -> bool {
         _ => false,
     }
 }
+
+/// Real connection layer for SQLite: owns a live
+/// `rusqlite::Connection`, executes agent statements inside
+/// the sandbox transaction, and rewinds by actually rolling
+/// back and replaying. This is the feasible local equivalent
+/// of the Postgres plan above — no driver for Postgres/Redis
+/// is bundled, so those stay statement-plan only (documented
+/// in the README, never claimed as a live connection).
+pub struct SqliteTxSandbox {
+    conn: rusqlite::Connection,
+    plan: TxSandbox,
+}
+
+impl SqliteTxSandbox {
+    pub fn open(path: &std::path::Path) -> Result<Self, String> {
+        let conn = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
+        Self::from_connection(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = rusqlite::Connection::open_in_memory().map_err(|e| e.to_string())?;
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(conn: rusqlite::Connection) -> Result<Self, String> {
+        let mut sandbox = Self {
+            conn,
+            plan: TxSandbox::new(),
+        };
+        let plan = sandbox.plan.begin();
+        sandbox.run_plan(plan)?;
+        Ok(sandbox)
+    }
+
+    fn run_plan(&mut self, statements: Vec<String>) -> Result<(), String> {
+        for statement in statements {
+            self.conn
+                .execute_batch(&statement)
+                .map_err(|e| format!("{statement}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn recorded(&self) -> &[String] {
+        self.plan.recorded()
+    }
+
+    /// Execute one agent statement inside the sandbox.
+    /// Blocked input (transaction control, multi-statement)
+    /// is never sent to the database and returns
+    /// `Ok(None)`. Writes return rows changed; a statement
+    /// that fails is un-recorded so rewind never replays it.
+    pub fn execute(&mut self, sql: &str) -> Result<Option<usize>, String> {
+        let before = self.plan.recorded().len();
+        let forward = self.plan.record_write(sql);
+        if forward == BLOCKED_STATEMENT {
+            return Ok(None);
+        }
+        match self.conn.execute(&forward, []) {
+            Ok(changed) => Ok(Some(changed)),
+            Err(e) => {
+                self.plan.statements.truncate(before);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Run a read query inside the sandbox transaction (sees
+    /// uncommitted agent writes). Values are rendered as text;
+    /// this is a debugging view, not a typed data API.
+    pub fn query(&mut self, sql: &str) -> Result<Vec<Vec<String>>, String> {
+        let forward = self.plan.record_write(sql);
+        if forward == BLOCKED_STATEMENT {
+            return Err("blocked statement (transaction control or multi-statement)".to_string());
+        }
+        let mut stmt = self.conn.prepare(&forward).map_err(|e| e.to_string())?;
+        let columns = stmt.column_count();
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let mut cells = Vec::with_capacity(columns);
+            for index in 0..columns {
+                let value = row.get_ref(index).map_err(|e| e.to_string())?;
+                cells.push(match value {
+                    rusqlite::types::ValueRef::Null => "NULL".to_string(),
+                    rusqlite::types::ValueRef::Integer(n) => n.to_string(),
+                    rusqlite::types::ValueRef::Real(n) => n.to_string(),
+                    rusqlite::types::ValueRef::Text(bytes) => {
+                        String::from_utf8_lossy(bytes).into_owned()
+                    }
+                    rusqlite::types::ValueRef::Blob(bytes) => {
+                        format!("<blob {} bytes>", bytes.len())
+                    }
+                });
+            }
+            out.push(cells);
+            if out.len() >= 10_000 {
+                break; // debugging view cap, not a data export
+            }
+        }
+        Ok(out)
+    }
+
+    /// Actually rewind the database to `step` recorded writes.
+    pub fn rewind_to(&mut self, step: usize) -> Result<(), String> {
+        let plan = self.plan.rewind_to(step);
+        self.run_plan(plan)
+    }
+
+    /// Roll back everything; the database is untouched.
+    pub fn discard(&mut self) -> Result<(), String> {
+        let plan = self.plan.discard();
+        self.run_plan(plan)
+    }
+
+    /// The only path that makes agent writes permanent.
+    pub fn commit(&mut self) -> Result<(), String> {
+        let plan = self.plan.commit();
+        self.run_plan(plan)
+    }
+}
+
+impl Drop for SqliteTxSandbox {
+    fn drop(&mut self) {
+        // Never leave agent writes dangling: an uncommitted
+        // transaction rolls back on close anyway, but say so
+        // explicitly while the connection is still usable.
+        if self.plan.is_begun() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}

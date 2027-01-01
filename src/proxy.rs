@@ -416,6 +416,11 @@ pub struct ProxyHandler {
     pub mode: GatewayMode,
     pub agent: String,
     pub shield: bool,
+    /// Chaos fault injected into the first intercepted request
+    /// of this run (live chaos branches). Shared across handler
+    /// clones so it fires exactly once per branch.
+    pub fault: Option<crate::chaos::Fault>,
+    fault_fired: Arc<std::sync::atomic::AtomicBool>,
     /// The one in-flight request for THIS handler instance.
     /// hudsucker clones the handler per request and passes the
     /// same clone to handle_response, and &mut self prevents
@@ -449,6 +454,8 @@ impl ProxyHandler {
             mode,
             agent: agent.to_string(),
             shield: false,
+            fault: None,
+            fault_fired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending: None,
             auth_token: None,
             authed_clients: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -691,6 +698,41 @@ impl HttpHandler for ProxyHandler {
             },
             auth_fingerprint,
         };
+
+        // Live chaos: the branch's fault replaces the first
+        // intercepted response (tape or upstream), exactly once.
+        // Later requests flow normally so we measure how the
+        // agent recovers, not a permanently broken world.
+        if let Some(fault) = self.fault {
+            if !self
+                .fault_fired
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                if fault == crate::chaos::Fault::SlowResponse {
+                    // Capped: a real 30s stall per branch would
+                    // make chaos runs unusable; 3s still exercises
+                    // client timeout/retry paths. Documented.
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                }
+                let (status, body) = fault.injected_response();
+                self.record_event(
+                    "http:chaos-fault",
+                    json!({"fault": fault.name(), "method": effect.method, "target": effect.target, "status": status}),
+                );
+                let injected = Response::builder()
+                    .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+                    .header("content-type", "application/json")
+                    .header("x-matd-source", "chaos-fault")
+                    .body(Body::from(body.to_string()))
+                    .unwrap_or_else(|_| {
+                        Response::builder()
+                            .status(StatusCode::INTERNAL_SERVER_ERROR)
+                            .body(Body::empty())
+                            .unwrap()
+                    });
+                return RequestOrResponse::Response(injected);
+            }
+        }
 
         if self.mode == GatewayMode::Replay {
             let recorded = {
@@ -1036,6 +1078,12 @@ pub struct ProxyConfig {
     pub ca_key: PathBuf,
     pub shield: bool,
     pub auth_token: Option<String>,
+    /// Chaos fault for live branches (None = normal proxy).
+    pub fault: Option<crate::chaos::Fault>,
+    /// Programmatic shutdown for wrapped runs (dream/chaos run
+    /// many proxies in one process; Ctrl-C alone would leak a
+    /// listener per variant). None = Ctrl-C only.
+    pub shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 /// Run the intercepting proxy until Ctrl-C. The caller owns the
@@ -1047,7 +1095,22 @@ pub async fn run_proxy(
     let ca = load_or_create_ca(&config.ca_cert, &config.ca_key)?;
     let mut handler = ProxyHandler::new(session, config.mode, &config.agent);
     handler.shield = config.shield;
+    handler.fault = config.fault;
     handler.auth_token = config.auth_token.clone();
+    let shutdown = config.shutdown;
+    let shutdown_fut = async move {
+        match shutdown {
+            Some(rx) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = rx => {}
+                }
+            }
+            None => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    };
 
     // Optional extra upstream root (enterprise/private CA, or a local
     // test CA). It is ADDED to the public webpki roots, never a
@@ -1083,9 +1146,7 @@ pub async fn run_proxy(
             .with_ca(ca)
             .with_http_connector(connector)
             .with_http_handler(handler)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+            .with_graceful_shutdown(shutdown_fut)
             .build()?;
         proxy.start().await?;
         return Ok(());
@@ -1096,9 +1157,7 @@ pub async fn run_proxy(
         .with_ca(ca)
         .with_rustls_connector(aws_lc_rs::default_provider())
         .with_http_handler(handler)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_fut)
         .build()?;
     proxy.start().await?;
     Ok(())

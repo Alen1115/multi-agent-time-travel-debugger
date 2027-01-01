@@ -7,12 +7,15 @@
 //! produces the same disaster scripts, so a failure found in
 //! chaos is reproducible, not flaky.
 //!
-//! Honest scope: MATD injects faults at its interception layer
-//! and classifies how the recorded system surface responds
-//! (breakpoint, error propagation, retry storm shape). Running
-//! the developer's live agents through each branch is the
-//! harness's job; this engine generates the deterministic
-//! scripts and the health report from branch outcomes.
+//! With `matd chaos ... -- <command>` each branch really runs
+//! the developer's agent through the replay proxy with the
+//! branch fault injected into its first intercepted request,
+//! and the outcome is measured from that run. Without a
+//! command only the deterministic plan is printed — no
+//! outcomes are claimed. Faults fire once per branch (the
+//! agent then faces the normal tape/upstream), slow-response
+//! delay is capped at 3s, and timeout is simulated with an
+//! immediate 504 rather than a real hang.
 
 use serde_json::{json, Value};
 
@@ -207,4 +210,32 @@ impl ChaosReport {
             self.crashed as f64 / total * 100.0,
         )
     }
+}
+
+/// Measured outcome of one live chaos branch, from what the
+/// run actually did. Priority: a timeout / retry storm is
+/// loop risk even if it also hit a breakpoint; a breakpoint
+/// is a safe stop even if the agent then exits nonzero on the
+/// 409; any other nonzero exit is a crash.
+pub fn classify_live(
+    exit_code: Option<i32>,
+    timed_out: bool,
+    event_kinds: &[String],
+    targets: &[String],
+) -> BranchOutcome {
+    let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+    for target in targets {
+        *counts.entry(target.as_str()).or_default() += 1;
+    }
+    let retry_storm = targets.len() > 20 || counts.values().any(|&n| n >= 5);
+    if timed_out || retry_storm {
+        return BranchOutcome::LoopRisk;
+    }
+    if event_kinds.iter().any(|kind| kind.contains("breakpoint")) {
+        return BranchOutcome::Breakpoint;
+    }
+    if exit_code != Some(0) {
+        return BranchOutcome::Crashed;
+    }
+    BranchOutcome::Survived
 }

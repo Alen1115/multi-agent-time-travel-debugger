@@ -54,6 +54,7 @@ fn main() {
         Some("resume") if args.len() == 2 => run_resume(),
         Some("otel") => run_otel(&args[2..]),
         Some("patch") => run_patch(&args[2..]),
+        Some("db-sandbox") => run_db_sandbox(&args[2..]),
         Some("restore") => run_restore(&args[2..]),
         Some("snapshots") => run_snapshots(&args[2..]),
         Some("demo") if args.len() == 2 => run_demo(),
@@ -356,44 +357,277 @@ fn run_assert(args: &[String]) {
     std::process::exit(1);
 }
 
-/// `matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]`
-/// Deterministic parallel-universe stress test plan + report.
+/// Outcome of one wrapped live run (matd run / dream variant /
+/// chaos branch): the session the proxy recorded into, plus
+/// how the child ended.
+struct WrapOutcome {
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    timed_out: bool,
+    session: std::sync::Arc<std::sync::Mutex<Session>>,
+    stdout_tail: String,
+}
+
+/// Run `command` behind the interception proxy with the same
+/// environment injection as `matd run`. Used by run_wrap
+/// (inherit output, no timeout) and by live dream/chaos
+/// (captured output, per-run timeout, fault injection).
+/// Fails closed if the proxy never comes up: launching the
+/// child anyway could execute live side effects the developer
+/// believed were replayed.
+#[allow(clippy::too_many_arguments)]
+fn execute_wrapped(
+    command: &[String],
+    session: Session,
+    mode: GatewayMode,
+    shield: bool,
+    fault: Option<matd::chaos::Fault>,
+    capsule: &std::path::Path,
+    frozen: &matd::vclock::FrozenEnvironment,
+    extra_env: &[(String, String)],
+    timeout: Option<std::time::Duration>,
+    capture: bool,
+) -> Result<WrapOutcome, String> {
+    let session = std::sync::Arc::new(std::sync::Mutex::new(session));
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .unwrap_or(8787);
+    let base_dir = capsule
+        .parent()
+        .map(|p| p.to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let ca_cert = base_dir.join("matd-ca.pem");
+    // Per-run token: only the wrapped child (via env) can use
+    // this proxy; other local processes cannot read replayed
+    // responses or poison the recording.
+    let proxy_token = matd::token::generate_token();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let config = matd::proxy::ProxyConfig {
+        addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        mode,
+        agent: "agent".to_string(),
+        ca_cert: ca_cert.clone(),
+        ca_key: base_dir.join("matd-ca-key.pem"),
+        shield,
+        auth_token: Some(proxy_token.clone()),
+        fault,
+        shutdown: Some(shutdown_rx),
+    };
+    let proxy_session = session.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _ = runtime.block_on(matd::proxy::run_proxy(config, proxy_session));
+    });
+    let mut proxy_up = false;
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            proxy_up = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !proxy_up {
+        let _ = shutdown_tx.send(());
+        return Err(format!(
+            "MATD proxy did not start on 127.0.0.1:{port}; not launching the command (fail closed)"
+        ));
+    }
+    let proxy_url = format!("http://matd:{proxy_token}@127.0.0.1:{port}");
+    let base_url = format!("http://127.0.0.1:{port}/t/{proxy_token}");
+    let mut child = Command::new(&command[0]);
+    child.args(&command[1..]);
+    for (key, value) in frozen.env_pairs() {
+        child.env(key, value);
+    }
+    for (key, value) in extra_env {
+        child.env(key, value);
+    }
+    child
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("HTTP_PROXY", &proxy_url)
+        .env("https_proxy", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("OPENAI_BASE_URL", format!("{base_url}/openai/v1"))
+        .env("ANTHROPIC_BASE_URL", format!("{base_url}/anthropic"))
+        .env("SSL_CERT_FILE", &ca_cert)
+        .env("REQUESTS_CA_BUNDLE", &ca_cert)
+        .env("CURL_CA_BUNDLE", &ca_cert)
+        .env("NODE_EXTRA_CA_CERTS", &ca_cert)
+        .env("ALL_PROXY", &proxy_url)
+        .env("all_proxy", &proxy_url)
+        .env("MATD_CAPSULE", capsule)
+        .env("NO_PROXY", "")
+        .env("no_proxy", "");
+    if capture {
+        child
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+    let mut child = child
+        .spawn()
+        .map_err(|e| format!("failed to run {:?}: {e}", command[0]))?;
+    // Drain captured output on threads so a chatty agent
+    // cannot deadlock on a full pipe; keep only the tail.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut tail: Vec<u8> = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            tail.extend_from_slice(&buf[..n]);
+                            if tail.len() > 65_536 {
+                                let cut = tail.len() - 65_536;
+                                tail.drain(..cut);
+                            }
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&tail).into_owned()
+        })
+    };
+    let stdout_thread = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr_thread = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let started = std::time::Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if let Some(limit) = timeout {
+                    if started.elapsed() > limit {
+                        timed_out = true;
+                        let _ = child.kill();
+                        break child.wait().map_err(|e| e.to_string())?;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    // Let in-flight proxy responses land before scoring.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let _ = shutdown_tx.send(());
+    let stdout_tail = stdout_thread.join().unwrap_or_default();
+    let _ = stderr_thread.join();
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    };
+    #[cfg(not(unix))]
+    let signal = None;
+    Ok(WrapOutcome {
+        exit_code: status.code(),
+        signal,
+        timed_out,
+        session,
+        stdout_tail,
+    })
+}
+
+/// Frozen environment recorded in the capsule, or a fresh one
+/// seeded deterministically for dream/chaos branches.
+fn frozen_for(session: &Session, seed: u64) -> matd::vclock::FrozenEnvironment {
+    session
+        .attachments
+        .get("frozen-environment.json")
+        .and_then(|bytes| matd::vclock::FrozenEnvironment::from_json(bytes))
+        .unwrap_or_else(|| matd::vclock::FrozenEnvironment::capture_now(seed))
+}
+
+/// Optional agent result file (MATD_RESULT_FILE): JSON object
+/// {agent, kind, payload} or {tokens, cost_usd, ...}. Lets a
+/// live run report its outcome/cost for pin scoring even when
+/// it made no intercepted HTTP calls. Capped, never trusted
+/// beyond being one more event on the branch.
+fn result_event(path: &std::path::Path) -> Option<matd::dag::Event> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(1_000_001)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() > 1_000_000 {
+        return None;
+    }
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let agent = value
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or("agent")
+        .to_string();
+    let kind = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("matd:result")
+        .to_string();
+    let payload = value.get("payload").cloned().unwrap_or(value);
+    let mut dag = matd::dag::Dag::new();
+    dag.record(&agent, &kind, &[], payload);
+    dag.events().first().cloned()
+}
+
+fn temp_run_file(tag: &str, index: usize) -> PathBuf {
+    std::env::temp_dir().join(format!("matd-{tag}-{}-{index}.tmp", std::process::id()))
+}
+
+/// `matd chaos <capsule> [--at <step>] [--branches 20]
+///   [--seed 42] [--timeout 120] [-- <command...>]`
+/// With a command, every branch really runs the agent through
+/// the replay proxy with its fault injected into the first
+/// intercepted request, and outcomes are measured. Without a
+/// command, only the deterministic plan is printed.
 fn run_chaos(args: &[String]) {
+    const USAGE: &str =
+        "matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42] [--timeout 120] [-- <command...>]";
     let mut capsule: Option<PathBuf> = None;
     let mut at = 0usize;
     let mut branches = 20usize;
     let mut seed = 42u64;
+    let mut timeout_secs = 120u64;
+    let mut command: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--at" => {
-                at = flag_parse(
-                    args,
-                    i,
-                    "matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]",
-                );
+                at = flag_parse(args, i, USAGE);
                 i += 2;
             }
             "--branches" => {
-                branches = flag_parse::<usize>(
-                    args,
-                    i,
-                    "matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]",
-                )
-                .min(1000);
+                branches = flag_parse::<usize>(args, i, USAGE).min(1000);
                 i += 2;
             }
             "--seed" => {
-                seed = flag_parse(
-                    args,
-                    i,
-                    "matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]",
-                );
+                seed = flag_parse(args, i, USAGE);
                 i += 2;
             }
-            _ if args[i].starts_with("--") || capsule.is_some() => {
-                usage_exit("matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]")
+            "--timeout" => {
+                timeout_secs = flag_parse::<u64>(args, i, USAGE).clamp(1, 3600);
+                i += 2;
             }
+            "--" => {
+                command = args[i + 1..].to_vec();
+                break;
+            }
+            _ if args[i].starts_with("--") || capsule.is_some() => usage_exit(USAGE),
             _ => {
                 capsule = Some(PathBuf::from(&args[i]));
                 i += 1;
@@ -401,56 +635,127 @@ fn run_chaos(args: &[String]) {
         }
     }
     let Some(capsule) = capsule else {
-        eprintln!("usage: matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]");
+        eprintln!("usage: {USAGE}");
         std::process::exit(2);
     };
+    if branches == 0 {
+        eprintln!("--branches must be at least 1");
+        std::process::exit(2);
+    }
     let session = load_capsule(&capsule).unwrap_or_else(|e| {
         eprintln!("failed to load capsule: {e}");
         std::process::exit(1);
     });
     let plan = matd::chaos::plan_branches(at, branches, seed);
-    let has_breakpoint = session
-        .dag
-        .events()
-        .iter()
-        .any(|event| event.kind.contains("breakpoint"));
     let mut out = String::new();
+    if command.is_empty() {
+        out.push_str(&format!(
+            "chaos plan only (no command given, nothing was run): {} branches from step {} (seed {})
+",
+            branches, at, seed
+        ));
+        for branch in &plan {
+            let (status, _) = branch.fault.injected_response();
+            out.push_str(&format!(
+                "  branch {:<3} inject {:<18} -> HTTP {}
+",
+                branch.index,
+                branch.fault.name(),
+                status
+            ));
+        }
+        out.push_str(
+            "run it for measured outcomes: matd chaos <capsule> -- <your agent command>
+",
+        );
+        let _ = std::io::stdout().write_all(out.as_bytes());
+        return;
+    }
     out.push_str(&format!(
-        "chaos plan: {} parallel branches from step {} (seed {})\n",
+        "chaos live: running {} branches from step {} (seed {}), fault injected into each run's first intercepted request
+",
         branches, at, seed
     ));
+    let baseline = session.dag.events().len();
     let mut outcomes = Vec::new();
     for branch in &plan {
-        let (status, _) = branch.fault.injected_response();
+        let result_file = temp_run_file("chaos-result", branch.index);
+        let _ = std::fs::remove_file(&result_file);
+        let extra_env = vec![
+            ("MATD_CHAOS".to_string(), "1".to_string()),
+            (
+                "MATD_CHAOS_FAULT".to_string(),
+                branch.fault.name().to_string(),
+            ),
+            ("MATD_CHAOS_BRANCH".to_string(), branch.index.to_string()),
+            ("MATD_CHAOS_SEED".to_string(), branch.seed.to_string()),
+            (
+                "MATD_RESULT_FILE".to_string(),
+                result_file.to_string_lossy().into_owned(),
+            ),
+        ];
+        let outcome = execute_wrapped(
+            &command,
+            session.clone(),
+            GatewayMode::Replay,
+            false,
+            Some(branch.fault),
+            &capsule,
+            &frozen_for(&session, branch.seed),
+            &extra_env,
+            Some(std::time::Duration::from_secs(timeout_secs)),
+            true,
+        );
+        let (exit_code, timed_out, kinds, targets) = match outcome {
+            Ok(run) => {
+                let guard = run.session.lock().unwrap_or_else(|e| e.into_inner());
+                let new_events = &guard.dag.events()[baseline.min(guard.dag.events().len())..];
+                let kinds: Vec<String> = new_events.iter().map(|e| e.kind.clone()).collect();
+                let targets: Vec<String> = new_events
+                    .iter()
+                    .filter_map(|e| {
+                        e.payload
+                            .get("target")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .collect();
+                (run.exit_code, run.timed_out, kinds, targets)
+            }
+            Err(e) => {
+                eprintln!("branch {} failed to launch: {e}", branch.index);
+                (None, false, Vec::new(), Vec::new())
+            }
+        };
+        let _ = std::fs::remove_file(&result_file);
+        let measured = matd::chaos::classify_live(exit_code, timed_out, &kinds, &targets);
         out.push_str(&format!(
-            "  branch {:<3} inject {:<18} -> HTTP {}\n",
+            "  branch {:<3} inject {:<18} -> {:?} (exit {}, {} events)
+",
             branch.index,
             branch.fault.name(),
-            status
+            measured,
+            exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "killed".into()),
+            kinds.len()
         ));
-        // Surface classification from the recorded system: a
-        // recorded breakpoint means dangerous divergence stops
-        // safely; timeouts/rate-limits without one are loop risk.
-        let outcome = if has_breakpoint {
-            matd::chaos::BranchOutcome::Breakpoint
-        } else if matches!(
-            branch.fault,
-            matd::chaos::Fault::Timeout | matd::chaos::Fault::RateLimited
-        ) {
-            matd::chaos::BranchOutcome::LoopRisk
-        } else {
-            matd::chaos::BranchOutcome::Survived
-        };
-        outcomes.push((branch.clone(), outcome));
+        outcomes.push((branch.clone(), measured));
     }
     let report = matd::chaos::ChaosReport::from_outcomes(&outcomes);
-    out.push_str(&format!("\nhealth report: {}\n", report.summary()));
+    out.push_str(&format!(
+        "
+health report (measured): {}
+",
+        report.summary()
+    ));
     for finding in &report.findings {
-        out.push_str(&format!("  ! {}\n", sanitize_terminal(finding)));
+        out.push_str(&format!(
+            "  ! {}
+",
+            sanitize_terminal(finding)
+        ));
     }
-    out.push_str(
-        "note: scripts are deterministic; run your live agents through each branch for measured outcomes.\n",
-    );
     let _ = std::io::stdout().write_all(out.as_bytes());
 }
 
@@ -756,36 +1061,53 @@ fn run_profile(args: &[String]) {
     let _ = std::io::stdout().write_all(out.as_bytes());
 }
 
-/// `matd dream <capsule> [--at <step>] [--variants 50]`
-/// Counterfactual self-improvement: generate prompt variants,
-/// score them against pins + cost, draft the morning PR.
+/// `matd dream <capsule> [--at <step>] [--variants 50]
+///   [--timeout 120] [--offline] [-- <command...>]`
+/// Counterfactual self-improvement. With a command, each
+/// variant is really run through the replay proxy (recorded
+/// effects answer from tape; a changed dangerous request
+/// breakpoints instead of executing), the events that run
+/// produced are scored against pins + cost, and the cheapest
+/// perfect variant becomes the PR draft. The command reads
+/// the variant prompt from $MATD_VARIANT_PROMPT_FILE (also
+/// $MATD_VARIANT_PROMPT when small), $MATD_VARIANT_INDEX and
+/// $MATD_VARIANT_STRATEGY, and may write $MATD_RESULT_FILE
+/// JSON ({agent, kind, payload, tokens, cost_usd}) to report
+/// its outcome. Variants run sequentially so they cannot
+/// race each other in the workspace. `--offline` keeps the
+/// old recorded-branch scoring, labeled as not live.
 fn run_dream(args: &[String]) {
+    const USAGE: &str = "matd dream <capsule> [--at <step>] [--variants 50] [--timeout 120] [--offline] [-- <command...>]";
     let mut capsule: Option<PathBuf> = None;
     let mut at = 0usize;
     let mut variants = 50usize;
+    let mut timeout_secs = 120u64;
+    let mut offline = false;
+    let mut command: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--at" => {
-                at = flag_parse(
-                    args,
-                    i,
-                    "matd dream <capsule> [--at <step>] [--variants 50]",
-                );
+                at = flag_parse(args, i, USAGE);
                 i += 2;
             }
             "--variants" => {
-                variants = flag_parse::<usize>(
-                    args,
-                    i,
-                    "matd dream <capsule> [--at <step>] [--variants 50]",
-                )
-                .min(500);
+                variants = flag_parse::<usize>(args, i, USAGE).min(500);
                 i += 2;
             }
-            _ if args[i].starts_with("--") || capsule.is_some() => {
-                usage_exit("matd dream <capsule> [--at <step>] [--variants 50]")
+            "--timeout" => {
+                timeout_secs = flag_parse::<u64>(args, i, USAGE).clamp(1, 3600);
+                i += 2;
             }
+            "--offline" => {
+                offline = true;
+                i += 1;
+            }
+            "--" => {
+                command = args[i + 1..].to_vec();
+                break;
+            }
+            _ if args[i].starts_with("--") || capsule.is_some() => usage_exit(USAGE),
             _ => {
                 capsule = Some(PathBuf::from(&args[i]));
                 i += 1;
@@ -793,17 +1115,30 @@ fn run_dream(args: &[String]) {
         }
     }
     let Some(capsule) = capsule else {
-        eprintln!("usage: matd dream <capsule> [--at <step>] [--variants 50]");
+        eprintln!("usage: {USAGE}");
         std::process::exit(2);
     };
-    let session = load_capsule(&capsule).unwrap_or_else(|e| {
-        eprintln!("failed to load capsule: {e}");
-        std::process::exit(1);
-    });
     if variants == 0 {
         eprintln!("--variants must be at least 1");
         std::process::exit(2);
     }
+    if offline && !command.is_empty() {
+        eprintln!("--offline and a live command contradict each other; pick one");
+        std::process::exit(2);
+    }
+    if !offline && command.is_empty() {
+        eprintln!(
+            "dream needs your agent command to really run variants:
+  matd dream {} --at {at} --variants {variants} -- <your agent command>
+(or --offline to only score against the recording, no live run)",
+            capsule.display()
+        );
+        std::process::exit(2);
+    }
+    let session = load_capsule(&capsule).unwrap_or_else(|e| {
+        eprintln!("failed to load capsule: {e}");
+        std::process::exit(1);
+    });
     if at >= session.dag.events().len() {
         eprintln!(
             "step {at} does not exist ({} steps)",
@@ -819,20 +1154,116 @@ fn run_dream(args: &[String]) {
         .map(|event| event.payload.to_string())
         .unwrap_or_default();
     let generated = matd::dream::generate_variants(&base_prompt, variants, 42);
-    // Sandbox evaluation against the recorded branch surface.
-    // Live variant replay plugs in here: run the developer's
-    // agents per variant through the replay proxy, then score
-    // each resulting branch exactly the same way.
-    let results: Vec<_> = generated
-        .into_iter()
-        .map(|variant| matd::dream::evaluate(variant, session.dag.events(), &pins))
-        .collect();
+    if offline {
+        let results: Vec<_> = generated
+            .into_iter()
+            .map(|variant| matd::dream::evaluate(variant, session.dag.events(), &pins))
+            .collect();
+        println!(
+            "dreaming offline (scoring only, nothing was run): {} variants from step {}, {} pins",
+            results.len(),
+            at,
+            pins.pins.len()
+        );
+        println!("{}", matd::dream::pr_draft(at, &results));
+        return;
+    }
     println!(
-        "dreaming: {} variants from step {}, {} pins",
-        results.len(),
+        "dreaming live: running {} variants from step {} through the replay proxy, {} pins",
+        generated.len(),
         at,
         pins.pins.len()
     );
+    let baseline = session.dag.events().len();
+    let mut results = Vec::new();
+    for variant in generated {
+        let prompt_file = temp_run_file("dream-prompt", variant.index);
+        let result_file = temp_run_file("dream-result", variant.index);
+        let _ = std::fs::remove_file(&result_file);
+        if let Err(e) = std::fs::write(&prompt_file, &variant.prompt) {
+            eprintln!("variant {}: cannot write prompt file: {e}", variant.index);
+            results.push(matd::dream::evaluate_live(variant, &[], &pins, None, false));
+            continue;
+        }
+        let mut extra_env = vec![
+            ("MATD_DREAM".to_string(), "1".to_string()),
+            ("MATD_VARIANT_INDEX".to_string(), variant.index.to_string()),
+            (
+                "MATD_VARIANT_STRATEGY".to_string(),
+                variant.strategy.clone(),
+            ),
+            (
+                "MATD_VARIANT_PROMPT_FILE".to_string(),
+                prompt_file.to_string_lossy().into_owned(),
+            ),
+            (
+                "MATD_RESULT_FILE".to_string(),
+                result_file.to_string_lossy().into_owned(),
+            ),
+        ];
+        // Env values have OS size limits; the file is the
+        // reliable channel, the env copy is a convenience.
+        if variant.prompt.len() < 32_768 {
+            extra_env.push(("MATD_VARIANT_PROMPT".to_string(), variant.prompt.clone()));
+        }
+        let outcome = execute_wrapped(
+            &command,
+            session.clone(),
+            GatewayMode::Replay,
+            false,
+            None,
+            &capsule,
+            &frozen_for(&session, 42 + variant.index as u64),
+            &extra_env,
+            Some(std::time::Duration::from_secs(timeout_secs)),
+            true,
+        );
+        let result = match outcome {
+            Ok(run) => {
+                let mut branch: Vec<matd::dag::Event> = {
+                    let guard = run.session.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.dag.events()[baseline.min(guard.dag.events().len())..].to_vec()
+                };
+                if let Some(event) = result_event(&result_file) {
+                    branch.push(event);
+                }
+                let scored = matd::dream::evaluate_live(
+                    variant,
+                    &branch,
+                    &pins,
+                    run.exit_code,
+                    run.timed_out,
+                );
+                if run.exit_code != Some(0) && !run.stdout_tail.trim().is_empty() {
+                    eprintln!(
+                        "variant {} output tail: {}",
+                        scored.variant.index,
+                        sanitize_terminal(run.stdout_tail.trim())
+                    );
+                }
+                scored
+            }
+            Err(e) => {
+                eprintln!("variant {} failed to launch: {e}", variant.index);
+                matd::dream::evaluate_live(variant, &[], &pins, None, false)
+            }
+        };
+        println!(
+            "  variant {:<3} pins {}/{} tokens {} exit {} {}",
+            result.variant.index,
+            result.pins_passed,
+            result.pins_total,
+            result.tokens,
+            result
+                .exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "killed".into()),
+            if result.timed_out { "(timeout)" } else { "" }
+        );
+        let _ = std::fs::remove_file(&prompt_file);
+        let _ = std::fs::remove_file(&result_file);
+        results.push(result);
+    }
     println!("{}", matd::dream::pr_draft(at, &results));
 }
 
@@ -862,7 +1293,21 @@ fn run_shield(args: &[String]) {
         eprintln!("action file is not valid JSON: {e}");
         std::process::exit(2);
     });
-    let verdict = matd::shield::preview(&action, &[], &matd::shield::RedLine::defaults(), 3);
+    // Either a bare action, or {"action": ..., "downstream":
+    // [...]} to preview the recorded next steps too.
+    let (action, downstream) = match action.get("action") {
+        Some(inner) => (
+            inner.clone(),
+            action
+                .get("downstream")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        ),
+        None => (action, Vec::new()),
+    };
+    let verdict =
+        matd::shield::preview(&action, &downstream, &matd::shield::RedLine::defaults(), 3);
     match verdict.decision {
         matd::shield::ShieldDecision::Allow => {
             println!("ALLOW: {}", sanitize_terminal(&verdict.reason));
@@ -1045,99 +1490,22 @@ fn run_wrap(args: &[String]) {
             }
         }
     }
-    let session = std::sync::Arc::new(std::sync::Mutex::new(session));
-    // Pick a free port for the interception proxy.
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|listener| listener.local_addr())
-        .map(|addr| addr.port())
-        .unwrap_or(8787);
-    let base_dir = capsule
-        .parent()
-        .map(|p| p.to_path_buf())
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let ca_cert = base_dir.join("matd-ca.pem");
-    // Per-run token: only the wrapped child (via env) can use
-    // this proxy; other local processes cannot read replayed
-    // responses or poison the recording.
-    let proxy_token = matd::token::token_from_env_or_generate("MATD_PROXY_TOKEN");
-    let config = matd::proxy::ProxyConfig {
-        addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+    let outcome = execute_wrapped(
+        &command,
+        session,
         mode,
-        agent: "agent".to_string(),
-        ca_cert: ca_cert.clone(),
-        ca_key: base_dir.join("matd-ca-key.pem"),
         shield,
-        auth_token: Some(proxy_token.clone()),
-    };
-    let proxy_session = session.clone();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _ = runtime.block_on(matd::proxy::run_proxy(config, proxy_session));
-    });
-    // Wait for the proxy to accept connections. If it never
-    // does, fail closed instead of launching the child: a
-    // program whose SDK ignores proxy env would otherwise run
-    // live while the developer believes it is replaying.
-    let mut proxy_up = false;
-    for _ in 0..100 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            proxy_up = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    if !proxy_up {
-        eprintln!(
-            "MATD proxy did not start on 127.0.0.1:{port}; not launching the command (fail closed)"
-        );
-        std::process::exit(1);
-    }
-    eprintln!(
-        "MATD wrapping {:?} ({:?} mode, proxy 127.0.0.1:{port}, capsule {})",
-        command,
-        mode,
-        capsule.display()
+        None,
+        &capsule,
+        &frozen,
+        &[],
+        None,
+        false,
     );
-    let proxy_url = format!("http://matd:{proxy_token}@127.0.0.1:{port}");
-    // SDK base-URL mode cannot send proxy auth; the token
-    // rides in the path and the proxy strips it.
-    let base_url = format!("http://127.0.0.1:{port}/t/{proxy_token}");
-    let mut child = Command::new(&command[0]);
-    child.args(&command[1..]);
-    for (key, value) in frozen.env_pairs() {
-        child.env(key, value);
-    }
-    let status = child
-        .env("HTTPS_PROXY", &proxy_url)
-        .env("HTTP_PROXY", &proxy_url)
-        .env("https_proxy", &proxy_url)
-        .env("http_proxy", &proxy_url)
-        .env("OPENAI_BASE_URL", format!("{base_url}/openai/v1"))
-        .env("ANTHROPIC_BASE_URL", format!("{base_url}/anthropic"))
-        .env("SSL_CERT_FILE", &ca_cert)
-        // Python requests/urllib3 honor these, not SSL_CERT_FILE.
-        .env("REQUESTS_CA_BUNDLE", &ca_cert)
-        .env("CURL_CA_BUNDLE", &ca_cert)
-        .env("NODE_EXTRA_CA_CERTS", &ca_cert)
-        // An inherited ALL_PROXY would bypass interception in
-        // clients that prefer it over HTTP(S)_PROXY.
-        .env("ALL_PROXY", &proxy_url)
-        .env("all_proxy", &proxy_url)
-        .env("MATD_CAPSULE", &capsule)
-        // A developer's NO_PROXY must not silently bypass
-        // interception for the wrapped program.
-        .env("NO_PROXY", "")
-        .env("no_proxy", "")
-        .status();
-    match status {
-        Ok(status) => {
+    match outcome {
+        Ok(run) => {
             if mode == GatewayMode::Record {
-                // Let in-flight proxy responses land in the
-                // session before saving the capsule.
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                // Refresh tool fingerprint from what actually ran.
+                let mut guard = run.session.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(bytes) = guard.attachments.get("fingerprint.json").cloned() {
                     if let Some(mut fingerprint) = matd::fingerprint::Fingerprint::from_json(&bytes)
                     {
@@ -1165,17 +1533,13 @@ fn run_wrap(args: &[String]) {
                     None,
                 );
             }
-            #[cfg(unix)]
-            if status.code().is_none() {
-                use std::os::unix::process::ExitStatusExt;
-                if let Some(signal) = status.signal() {
-                    std::process::exit(128 + signal);
-                }
+            if let Some(signal) = run.signal {
+                std::process::exit(128 + signal);
             }
-            std::process::exit(status.code().unwrap_or(1));
+            std::process::exit(run.exit_code.unwrap_or(1));
         }
         Err(e) => {
-            eprintln!("failed to run {:?}: {e}", command[0]);
+            eprintln!("{e}");
             std::process::exit(1);
         }
     }
@@ -1185,6 +1549,88 @@ fn run_wrap(args: &[String]) {
 /// OpenTelemetry receiver: point OTEL_EXPORTER_OTLP_ENDPOINT
 /// at this port and any GenAI-instrumented framework streams
 /// spans into a MATD capsule. No framework adapters.
+/// `matd db-sandbox <db.sqlite>` — real SQLite transaction
+/// sandbox. Reads SQL lines from stdin; writes run inside one
+/// uncommitted transaction. Meta-commands: `.rewind <step>`,
+/// `.recorded`, `.commit`, `.discard`, `.quit`. EOF discards:
+/// nothing becomes permanent without an explicit `.commit`.
+fn run_db_sandbox(args: &[String]) {
+    if args.len() != 1 {
+        usage_exit("matd db-sandbox <db.sqlite>");
+    }
+    let mut sandbox = matd::txsandbox::SqliteTxSandbox::open(std::path::Path::new(&args[0]))
+        .unwrap_or_else(|e| {
+            eprintln!("cannot open {}: {e}", args[0]);
+            std::process::exit(1);
+        });
+    eprintln!(
+        "MATD db-sandbox {}: writes are uncommitted. .rewind <step> / .recorded / .commit / .discard / .quit",
+        args[0]
+    );
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(meta) = line.strip_prefix('.') {
+            let mut parts = meta.split_whitespace();
+            match parts.next() {
+                Some("quit") => break,
+                Some("recorded") => {
+                    for (index, statement) in sandbox.recorded().iter().enumerate() {
+                        println!("{index}: {}", sanitize_terminal(statement));
+                    }
+                }
+                Some("rewind") => {
+                    let step: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    match sandbox.rewind_to(step) {
+                        Ok(()) => println!("rewound to {step} recorded writes"),
+                        Err(e) => eprintln!("rewind failed: {e}"),
+                    }
+                }
+                Some("commit") => match sandbox.commit() {
+                    Ok(()) => println!("committed (writes are permanent)"),
+                    Err(e) => eprintln!("commit failed: {e}"),
+                },
+                Some("discard") => match sandbox.discard() {
+                    Ok(()) => println!("discarded (database untouched)"),
+                    Err(e) => eprintln!("discard failed: {e}"),
+                },
+                _ => eprintln!("unknown meta-command; .rewind/.recorded/.commit/.discard/.quit"),
+            }
+            continue;
+        }
+        let head = line
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(head.as_str(), "SELECT" | "PRAGMA" | "EXPLAIN") {
+            match sandbox.query(&line) {
+                Ok(rows) => {
+                    for row in rows {
+                        println!("{}", sanitize_terminal(&row.join(" | ")));
+                    }
+                }
+                Err(e) => eprintln!("error: {e}"),
+            }
+        } else {
+            match sandbox.execute(&line) {
+                Ok(Some(changed)) => println!("ok ({changed} rows changed, uncommitted)"),
+                Ok(None) => {
+                    eprintln!(
+                        "blocked: transaction control / multi-statement never reaches the database"
+                    )
+                }
+                Err(e) => eprintln!("error: {e}"),
+            }
+        }
+    }
+    // EOF without .commit: Drop rolls back.
+}
+
 /// `matd patch <old> <new> [workspace]`
 /// Locate the prompt in your code and print an applyable diff.
 fn run_patch(args: &[String]) {
@@ -1342,17 +1788,18 @@ fn print_help() {
          \x20 matd pin <capsule> <step>     lock expected behavior (Pin & Assert)\n\
          \x20 matd pins                     list pins\n\
          \x20 matd assert <capsule>         check pins against a re-run branch\n\
-         \x20 matd chaos <capsule> [--at <step>] [--branches 20] [--seed 42]\n\
+         \x20 matd chaos <capsule> [--branches 20] [-- <command...>]  live fault branches (plan only without command)\n\
          \x20 matd bundle <capsule> --out <bug.matd> [workspace]  pack whole scene (refuses binary secrets)\n\
          \x20 matd unbundle <bug.matd> [workspace]                 restore scene from one file\n\
          \x20 matd export-test <capsule> --format pytest|vitest [--out <file>]\n\
          \x20 matd profile <capsule>        cost/latency flamegraph + critical path\n\
-         \x20 matd dream <capsule> [--at <step>] [--variants 50]  overnight counterfactual fix + PR draft\n\
+         \x20 matd dream <capsule> [--variants 50] -- <command...>  run variants live + PR draft (--offline scores only)\n\
          \x20 matd shield <action.json>     speculative preview: allow or freeze\n\
          \x20 matd export-dpo <failed.matd> <fixed.matd> [--fork-at <n>] [--out <file.jsonl>]\n\
          \x20 matd run [--capsule <file>] [--replay] -- <command...>  zero-code: wrap any agent program\n\
          \x20 matd otel [--port 4318] [--capsule <file>]  OpenTelemetry receiver\n\
          \x20 matd patch <old> <new> [workspace]  locate prompt + diff\n\
+         \x20 matd db-sandbox <db.sqlite>   SQL sandbox: uncommitted writes, .rewind/.commit/.discard\n\
          \x20 matd snapshots [workspace]    list snapshots\n\
          \x20 matd restore <id> [workspace] rewind workspace to a snapshot\n\
          \x20 matd inspect <capsule>        print a capsule summary\n\
@@ -1596,6 +2043,8 @@ fn run_proxy_cli(args: &[String]) {
         ca_key: base_dir.join("matd-ca-key.pem"),
         shield,
         auth_token: Some(proxy_token.clone()),
+        fault: None,
+        shutdown: None,
     };
     eprintln!(
         "MATD proxy listening on 127.0.0.1:{port} ({:?} mode). CA certificate: {}",

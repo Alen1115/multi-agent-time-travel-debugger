@@ -256,12 +256,19 @@ is consistent even while an agent holds the database open in
 WAL mode; `-wal`/`-shm` sidecars are folded in, never stored
 separately, and stale sidecars are removed on restore.
 
-Standalone database services (local Postgres / Redis) are not
-snapshotted. `matd::txsandbox::TxSandbox` wraps agent writes in
-one uncommitted transaction: rewind is `ROLLBACK` plus replay
-of the recorded writes up to the target step, and only an
-explicit developer commit makes anything permanent. For full
-isolation, run the database in a Docker container per session.
+Standalone database services are not snapshotted. For SQLite
+there is a real connection layer, `matd::txsandbox::SqliteTxSandbox`
+(also `matd db-sandbox <db.sqlite>`, SQL on stdin, meta-commands
+`.rewind <step>` / `.recorded` / `.commit` / `.discard`): agent
+writes execute inside one uncommitted transaction, rewind really
+rolls back and replays the recorded writes up to the target step,
+agent `COMMIT`/multi-statement input is blocked before it reaches
+the database, and only an explicit commit makes anything
+permanent (EOF/drop rolls back). For Postgres, `TxSandbox`
+produces the same statement plan to send over your own
+connection — no Postgres/Redis driver is bundled, so that path
+is plan-only, not a live connection. For full isolation, run
+the database in a Docker container per session.
 
 ## Regression diff and Pin & Assert
 
@@ -288,8 +295,17 @@ team's regression tests for agent behavior).
 ## V3/V4: chaos, capsule sharing, CI tests, profiling, dreaming, shield, DPO
 
 ```sh
-matd chaos session.matd --at 4 --branches 20 --seed 42
-# deterministic parallel-universe fault injection + health report
+matd chaos session.matd --at 4 --branches 20 --seed 42 -- python my_agents.py
+# LIVE: each branch really runs your agent through the replay
+# proxy with its fault (503/timeout/empty/malformed/prompt-
+# injection/slow/duplicate/rate-limited) injected into the
+# first intercepted request; outcomes (survived / breakpoint /
+# loop risk / crashed) are measured from the run. The agent
+# sees $MATD_CHAOS_FAULT/$MATD_CHAOS_BRANCH/$MATD_CHAOS_SEED.
+# Without a command only the deterministic plan is printed —
+# no outcomes are claimed. Faults fire once per branch;
+# slow-response delay is capped at 3s; timeout is an immediate
+# simulated 504. --timeout <secs> caps each branch (default 120).
 
 matd bundle session.matd --out bug_report.matd
 matd unbundle bug_report.matd
@@ -310,11 +326,30 @@ matd export-test session.matd --format vitest --out matd.regression.test.ts
 matd profile session.matd
 # per-node tokens / dollars / ms / context redundancy + critical path
 
-matd dream session.matd --at 4 --variants 50
-# counterfactual self-improvement: variant scoring + PR draft
-# (human reviews; never auto-merges)
+matd dream session.matd --at 4 --variants 50 -- python my_agents.py
+# LIVE counterfactual self-improvement: each prompt variant is
+# really run through the replay proxy (recorded effects answer
+# from tape; a changed dangerous request breakpoints instead of
+# executing), the events that run produced are scored against
+# your pins + token cost, and the cheapest perfect variant
+# becomes a PR draft (human reviews; never auto-merges). A
+# crashed/timed-out variant can never win. Variants run
+# sequentially so they cannot race in your workspace;
+# --timeout <secs> caps each one (default 120).
+# Your command reads the variant prompt from
+# $MATD_VARIANT_PROMPT_FILE (also $MATD_VARIANT_PROMPT when
+# small), plus $MATD_VARIANT_INDEX / $MATD_VARIANT_STRATEGY,
+# and may write $MATD_RESULT_FILE as JSON
+# {"agent":"agent","kind":"matd:result","payload":{"ok":true,"tokens":123}}
+# to report its outcome/cost for pin scoring.
+# Variant generation is deterministic strategy mutation (no
+# built-in meta-optimizer LLM; your command may use one).
+# `matd dream session.matd --offline` only scores variants
+# against the recording and says so — it runs nothing.
 
 matd shield action.json
+# action.json is a bare action, or {"action": ..., "downstream":
+# [...next recorded actions...]} to preview downstream too
 matd proxy --mode record --capsule session.matd --port 8080 --shield
 # speculative execution shield: red-line actions freeze before
 # they reach the real network
@@ -456,6 +491,13 @@ needs the caller to use the scheduler timeout/abandon path.
   harm; it does not undo it.
 - Agent-internal memory variables require framework adapters; the
   interception layer alone cannot see inside a process.
+- Dream variant generation is deterministic mutation, not a
+  built-in meta-optimizer LLM. Live dream/chaos run your command
+  sequentially through the replay proxy: read-only replay misses
+  can still go live (same rule as `matd run --replay`), so point
+  them at agents whose read-only calls are safe to repeat.
+- TxSandbox has a real SQLite connection layer; Postgres/Redis
+  are statement-plan only (no bundled driver).
 
 ## Roadmap
 
@@ -476,7 +518,7 @@ needs the caller to use the scheduler timeout/abandon path.
 ## Run
 
 ```sh
-cargo test            # 157 tests: core, capsule, MCP, proxy, red-team,
+cargo test            # 164 tests: core, capsule, MCP, proxy, red-team,
                       # scheduler, copy-on-write
 cargo run             # tiny demo: causal read pinning + replayed charge
 
@@ -522,6 +564,22 @@ React＋React Flow 分支時間軸介面、紅隊稽核全修、Python 框架
 桌面編譯要在 Windows／macOS 上做；Windows ReFS 區塊克隆已實作，
 待真 Dev Drive 驗證（見 VERIFY.md）。
 用法見上方英文 Run 段落，指令皆已實測。
+
+夢境（V4）是真跑：`matd dream session.matd --at 4 --variants 50 -- python my_agents.py`
+會把每個提示變體真的跑過重演代理（錄好的副作用從錄影回答，改過的
+危險請求停在斷點不會真的執行），用你釘住的正確行為和 token 成本
+評分，選最便宜的全過變體寫成 PR 草稿給人審核，永不自動合併。
+你的程式從 `$MATD_VARIANT_PROMPT_FILE` 讀變體提示，也可把結果寫到
+`$MATD_RESULT_FILE`（JSON）回報。`--offline` 只是對錄影評分、不跑
+任何東西，畫面會明說。變體產生是固定策略變化，沒有內建的
+meta-optimizer LLM（你的程式可以用自己的）。
+
+混沌（V3）也是真跑：`matd chaos session.matd --branches 20 -- python my_agents.py`
+每個分支真的執行你的 Agent，把故障注入第一個被攔截的請求，結果是
+量出來的；不給指令只印計畫、不宣稱結果。資料庫沙箱：
+`matd db-sandbox <db.sqlite>` 是真 SQLite 連線，寫入不提交、
+`.rewind` 真倒帶、只有 `.commit` 才永久生效；Postgres/Redis 只有
+語句計畫、沒有內建驅動。
 
 ## Code signing
 

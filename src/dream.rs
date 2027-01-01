@@ -8,9 +8,13 @@
 //! for a human to review — never an auto-merge.
 //!
 //! Honest scope: variant *generation* here is deterministic
-//! mutation of the recorded prompt (the meta-optimizer LLM is
-//! pluggable by the developer); variant *evaluation* is exact:
-//! pins + profiler cost on the replayed branch.
+//! mutation of the recorded prompt (no meta-optimizer LLM is
+//! built in; the agent command itself may use one). With
+//! `matd dream ... -- <command>` each variant is really run
+//! through the replay proxy and scored on the events that run
+//! produced. Without a command (`--offline`) variants are only
+//! scored against the recorded branch — labeled as such, never
+//! presented as a live result.
 
 use crate::dag::Event;
 use crate::pins::PinSet;
@@ -77,6 +81,16 @@ pub struct VariantResult {
     pub pins_total: usize,
     pub tokens: u64,
     pub cost_usd: f64,
+    /// True when the variant was really executed (live command
+    /// through the replay proxy), false for offline scoring
+    /// against the recorded branch.
+    pub live: bool,
+    /// Exit code of the live run (None = killed by timeout /
+    /// signal, or offline).
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    /// Events the live run produced (0 offline).
+    pub events: usize,
 }
 
 impl VariantResult {
@@ -98,6 +112,36 @@ pub fn evaluate(variant: Variant, branch: &[Event], pins: &PinSet) -> VariantRes
         pins_total: pins.pins.len(),
         tokens: profile.total_tokens,
         cost_usd: profile.total_cost_usd,
+        live: false,
+        exit_code: None,
+        timed_out: false,
+        events: 0,
+    }
+}
+
+/// Score a branch a live variant run actually produced.
+/// A crashed/timed-out run can never win, even if the events
+/// it managed to emit happen to satisfy every pin.
+pub fn evaluate_live(
+    variant: Variant,
+    branch: &[Event],
+    pins: &PinSet,
+    exit_code: Option<i32>,
+    timed_out: bool,
+) -> VariantResult {
+    let mut result = evaluate(variant, branch, pins);
+    result.live = true;
+    result.exit_code = exit_code;
+    result.timed_out = timed_out;
+    result.events = branch.len();
+    result
+}
+
+impl VariantResult {
+    /// Eligible to win: perfect pins, and (if live) the run
+    /// actually finished successfully.
+    pub fn eligible(&self) -> bool {
+        self.perfect() && (!self.live || (!self.timed_out && self.exit_code == Some(0)))
     }
 }
 
@@ -107,7 +151,7 @@ pub fn evaluate(variant: Variant, branch: &[Event], pins: &PinSet) -> VariantRes
 pub fn best(results: &[VariantResult]) -> Option<&VariantResult> {
     results
         .iter()
-        .filter(|result| result.perfect())
+        .filter(|result| result.eligible())
         .min_by(|a, b| {
             a.tokens
                 .cmp(&b.tokens)
@@ -133,14 +177,26 @@ pub fn pr_draft(failing_step: usize, results: &[VariantResult]) -> String {
             let fence = "`".repeat(longest_run.max(2) + 1);
             format!(
                 "## MATD overnight fix\n\n\
-                 Production failed at step {failing_step}. I scored {total} prompt variants \
-                 against the recorded branch and its pinned assertions (no live replay).\n\n\
+                 Production failed at step {failing_step}. {how}\n\n\
                  **Winning variant #{index}** ({strategy}): passes {passed}/{pins} \
                  pinned assertions, {tokens} tokens (${cost:.4}).\n\n\
                  ### New prompt\n\n{fence}\n{prompt}\n{fence}\n\n\
                  Please review and merge if it looks right. \
                  Regression test: `matd export-test` output attached by CI.\n",
-                total = results.len(),
+                how = if winner.live {
+                    format!(
+                        "I ran {} prompt variants live through the replay proxy \
+                         (recorded effects answered from tape) and scored the events \
+                         each run produced against the pinned assertions.",
+                        results.len()
+                    )
+                } else {
+                    format!(
+                        "I scored {} prompt variants against the recorded branch \
+                         and its pinned assertions (offline scoring, no live replay).",
+                        results.len()
+                    )
+                },
                 index = winner.variant.index,
                 strategy = winner.variant.strategy,
                 passed = winner.pins_passed,
@@ -164,9 +220,14 @@ pub fn pr_draft(failing_step: usize, results: &[VariantResult]) -> String {
             };
             format!(
                 "## MATD overnight report\n\n\
-                 Production failed at step {failing_step}. I scored {total} \
-                 prompt variants against the recorded branch; {reason}. \
+                 Production failed at step {failing_step}. I {verb} {total} \
+                 prompt variants; {reason}. \
                  Human judgment needed — no prompt change proposed.\n",
+                verb = if results.iter().any(|r| r.live) {
+                    "ran"
+                } else {
+                    "scored offline"
+                },
                 total = results.len(),
                 reason = reason,
             )
