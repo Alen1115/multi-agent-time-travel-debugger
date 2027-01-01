@@ -84,7 +84,9 @@ matd patch "old prompt text" "new prompt text"
 ## Use it with your own AI agents
 
 MATD is a terminal tool. Connect your agents, record one run,
-then rewind and replay it without repeating real side effects:
+then rewind and replay it without repeating real side effects.
+Keep the terminal open while `matd ui` is running — closing it
+stops the timeline page (your recording file is already saved).
 
 ```sh
 # 1. Record: start the proxy, point your agent at it, run it.
