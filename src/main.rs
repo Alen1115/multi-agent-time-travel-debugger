@@ -45,6 +45,8 @@ fn main() {
         Some("restore") => run_restore(&args[2..]),
         Some("snapshots") => run_snapshots(&args[2..]),
         Some("demo") => run_demo(),
+        Some("update") => matd::update::run_update(),
+        Some("version" | "--version" | "-V") => println!("matd {}", matd::update::VERSION),
         Some("help" | "--help" | "-h") => print_help(),
         None => run_default(),
         Some(unknown) => {
@@ -1103,6 +1105,8 @@ fn print_help() {
          \x20 matd inspect <capsule>        print a capsule summary\n\
          \x20 matd ui --capsule <file> [--port 1421] [--dist ui/dist]\n\
          \x20 matd demo-capsule <file>      write a sample capsule\n\
+         \x20 matd update                   download and install the latest version
+         \x20 matd version                  print version
          \x20 matd help                     this text"
     );
 }

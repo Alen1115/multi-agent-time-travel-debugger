@@ -81,6 +81,13 @@ get an applyable diff:
 matd patch "old prompt text" "new prompt text"
 ```
 
+Updating later is one command — it downloads the newest
+release, verifies its checksum, and replaces itself:
+
+```sh
+matd update
+```
+
 ## Use it with your own AI agents
 
 MATD is a terminal tool. Connect your agents, record one run,
