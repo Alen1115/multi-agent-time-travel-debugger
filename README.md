@@ -32,7 +32,7 @@ instead of downloading the `.exe` by hand: a manual download
 lands in Downloads, and downloading again creates a second copy
 named `matd-windows-x86_64 (1).exe` while the old one keeps
 running — the classic "I updated but nothing changed" trap.
-After installing, verify with `matd version`, and update later
+After installing, open a new terminal (so `matd` is found), verify with `matd version`, and update later
 with `matd update` (never re-download by hand).
 
 ### Windows warning? That's expected (for now)
