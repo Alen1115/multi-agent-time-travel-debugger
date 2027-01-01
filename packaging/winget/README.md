@@ -9,20 +9,20 @@ the owner's GitHub account).
 ## Submit (owner, one time)
 
 1. Fork `microsoft/winget-pkgs` on GitHub.
-2. Copy `manifests/a/Alen1115/MATD/0.1.2/` from this folder into
+2. Copy `manifests/a/Alen1115/MATD/0.1.6/` from this folder into
    the same path in the fork.
 3. Optional local check on Windows:
-   `winget validate --manifest manifests\a\Alen1115\MATD\0.1.2`
-   and `winget install --manifest manifests\a\Alen1115\MATD\0.1.2`.
+   `winget validate --manifest manifests\a\Alen1115\MATD\0.1.6`
+   and `winget install --manifest manifests\a\Alen1115\MATD\0.1.6`.
 4. Open a pull request to `microsoft/winget-pkgs` titled
-   `New package: Alen1115.MATD version 0.1.2`.
+   `New package: Alen1115.MATD version 0.1.6`.
 5. The winget bot validates the installer URL and SHA256, then a
    moderator reviews. After merge, anyone can run
    `winget install Alen1115.MATD`.
 
 ## New version later
 
-Copy the `0.1.2` folder to the new version, update
+Copy the `0.1.6` folder to the new version, update
 `PackageVersion`, `InstallerUrl` and `InstallerSha256` (from the
 release `.sha256` asset), and open another PR. The portable
 installer type means winget places the single `matd` command on
