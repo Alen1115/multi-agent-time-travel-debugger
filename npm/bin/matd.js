@@ -7,7 +7,7 @@ const fs = require("fs");
 const https = require("https");
 const path = require("path");
 
-const VERSION = "0.1.9";
+const VERSION = "0.2.0";
 const assets = {
   "win32-x64": "matd-windows-x86_64.exe",
   "linux-x64": "matd-linux-x86_64",
