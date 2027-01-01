@@ -26,8 +26,20 @@ use crate::util::MaybeTls;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::time::Duration;
 
-const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_ARRAY_ITEMS: usize = 1_000_000;
+/// Per-bulk-string cap.
+const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
+/// Whole-reply caps across all nesting levels: a hostile or
+/// broken server must not OOM the sandbox with deeply nested
+/// arrays or millions of tiny items.
+const MAX_TOTAL_REPLY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ARRAY_ITEMS: usize = 100_000;
+const MAX_TOTAL_ITEMS: usize = 100_000;
+const MAX_REPLY_DEPTH: usize = 64;
+const MAX_LINE_BYTES: usize = 64 * 1024;
+/// Agent command caps (recorded for rewind replay).
+const MAX_COMMAND_ARGS: usize = 4096;
+const MAX_COMMAND_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RECORDED_COMMANDS: usize = 100_000;
 
 /// Commands an agent may never send through the sandbox:
 /// transaction control (would break the sandbox), connection
@@ -75,7 +87,51 @@ const BLOCKED_COMMANDS: &[&str] = &[
     "LASTSAVE",
     "SWAPDB",
     "MOVE",
+    // Module loading is code execution on the server; HELLO
+    // switches protocol/auth state mid-connection.
+    "MODULE",
+    "HELLO",
+    // Server introspection/admin that has no place queued in a
+    // sandbox transaction.
+    "COMMAND",
+    "INFO",
+    "MEMORY",
+    "LATENCY",
+    "SLOWLOG",
+    "ROLE",
+    "KEYS",
+    // Pub/sub state (unsubscribe family included).
+    "UNSUBSCRIBE",
+    "PUNSUBSCRIBE",
+    "SUNSUBSCRIBE",
+    "PUBLISH",
+    "SPUBLISH",
+    // Blocking commands would hang EXEC (and the commit path)
+    // instead of executing as a queued write.
+    "BLPOP",
+    "BRPOP",
+    "BLMOVE",
+    "BRPOPLPUSH",
+    "BZPOPMIN",
+    "BZPOPMAX",
+    "BLMPOP",
+    "BZMPOP",
+    "XREAD",
+    "XREADGROUP",
+    "WAIT",
+    "WAITAOF",
 ];
+
+/// Is this command name blocked from the sandbox? Names are
+/// matched case-insensitively after trimming; anything with
+/// embedded whitespace/control characters is not a command
+/// name at all and is blocked rather than forwarded.
+pub(crate) fn is_blocked_command(head: &str) -> bool {
+    head.is_empty()
+        || head != head.trim()
+        || head.chars().any(|c| c.is_whitespace() || c.is_control())
+        || BLOCKED_COMMANDS.contains(&head.to_ascii_uppercase().as_str())
+}
 
 #[derive(Clone, Debug)]
 pub struct RedisConfig {
@@ -91,6 +147,9 @@ pub struct RedisConfig {
 /// `rediss://...` for TLS. Password falls back to
 /// `REDISCLI_AUTH` so it need not sit in a shell argument.
 pub fn parse_redis_url(url: &str) -> Result<RedisConfig, String> {
+    if url.len() > 8192 || url.contains(['\0', '\r', '\n']) {
+        return Err("redis URL too long or contains control characters".to_string());
+    }
     let (tls, rest) = if let Some(rest) = url.strip_prefix("rediss://") {
         (true, rest)
     } else if let Some(rest) = url.strip_prefix("redis://") {
@@ -162,17 +221,26 @@ pub enum RedisReply {
 impl RedisReply {
     /// One-line debugging rendering for the CLI.
     pub fn render(&self) -> String {
+        self.render_depth(0)
+    }
+
+    fn render_depth(&self, depth: usize) -> String {
         match self {
             RedisReply::Simple(text) => text.clone(),
             RedisReply::Error(text) => format!("error: {text}"),
             RedisReply::Integer(n) => n.to_string(),
             RedisReply::Bulk(None) => "(nil)".to_string(),
             RedisReply::Bulk(Some(text)) => text.clone(),
-            RedisReply::Array(items) => items
-                .iter()
-                .map(|item| item.render())
-                .collect::<Vec<_>>()
-                .join(" | "),
+            RedisReply::Array(items) => {
+                if depth >= MAX_REPLY_DEPTH {
+                    return "<nested reply truncated>".to_string();
+                }
+                items
+                    .iter()
+                    .map(|item| item.render_depth(depth + 1))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            }
         }
     }
 }
@@ -269,7 +337,11 @@ impl RedisTxSandbox {
         let Some(head) = args.first() else {
             return Ok(None);
         };
-        if BLOCKED_COMMANDS.contains(&head.to_ascii_uppercase().as_str()) {
+        if is_blocked_command(head)
+            || args.len() > MAX_COMMAND_ARGS
+            || args.iter().map(String::len).sum::<usize>() > MAX_COMMAND_BYTES
+            || self.recorded.len() >= MAX_RECORDED_COMMANDS
+        {
             return Ok(None);
         }
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -365,19 +437,93 @@ fn expect_ok(reply: RedisReply, what: &str) -> Result<(), String> {
 }
 
 /// Read one RESP reply. Bulk strings are rendered lossy
-/// UTF-8 (debugging view); lengths are capped so a hostile
-/// or broken server cannot OOM the sandbox.
+/// UTF-8 (debugging view); depth, item count, line length and
+/// total bytes are capped across the whole nested reply so a
+/// hostile or broken server cannot OOM or stack-overflow the
+/// sandbox. Aggregate counts use checked arithmetic: a map
+/// header of `%9223372036854775807` must error, not overflow.
 pub fn read_reply(reader: &mut impl BufRead) -> Result<RedisReply, String> {
+    let mut budget = ReplyBudget { items: 0, bytes: 0 };
+    read_reply_inner(reader, 0, &mut budget)
+}
+
+struct ReplyBudget {
+    items: usize,
+    bytes: usize,
+}
+
+impl ReplyBudget {
+    fn charge(&mut self, items: usize, bytes: usize) -> Result<(), String> {
+        self.items = self
+            .items
+            .checked_add(items)
+            .filter(|total| *total <= MAX_TOTAL_ITEMS)
+            .ok_or("Redis reply has too many items")?;
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .filter(|total| *total <= MAX_TOTAL_REPLY_BYTES)
+            .ok_or("Redis reply too large")?;
+        Ok(())
+    }
+}
+
+fn read_reply_line(reader: &mut impl BufRead) -> Result<String, String> {
     let mut line = String::new();
     let read = reader
         .by_ref()
-        .take(64 * 1024)
+        .take((MAX_LINE_BYTES + 1) as u64)
         .read_line(&mut line)
         .map_err(|e| format!("Redis read failed: {e}"))?;
     if read == 0 {
         return Err("Redis closed the connection".into());
     }
-    let line = line.trim_end_matches(['\r', '\n']);
+    // A line that filled the cap without a newline is overlong;
+    // parsing the truncated prefix would desynchronize framing.
+    if line.len() > MAX_LINE_BYTES && !line.ends_with('\n') {
+        return Err("Redis reply line too long".into());
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn read_bulk_body(reader: &mut impl BufRead, length: usize) -> Result<Vec<u8>, String> {
+    let mut buf = vec![0u8; length + 2];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|e| format!("Redis read failed: {e}"))?;
+    if &buf[length..] != b"\r\n" {
+        return Err("malformed Redis bulk string terminator".into());
+    }
+    buf.truncate(length);
+    Ok(buf)
+}
+
+/// Parse a RESP length: `-1` is null, other negatives and
+/// values over the cap are errors.
+fn parse_length(rest: &str, cap: usize, what: &str) -> Result<Option<usize>, String> {
+    let value: i64 = rest
+        .parse()
+        .map_err(|_| format!("malformed Redis {what} length"))?;
+    if value == -1 {
+        return Ok(None);
+    }
+    if value < 0 || value as u64 > cap as u64 {
+        return Err(format!("Redis {what} reply too large"));
+    }
+    Ok(Some(value as usize))
+}
+
+fn read_reply_inner(
+    reader: &mut impl BufRead,
+    depth: usize,
+    budget: &mut ReplyBudget,
+) -> Result<RedisReply, String> {
+    if depth > MAX_REPLY_DEPTH {
+        return Err("Redis reply nested too deeply".into());
+    }
+    budget.charge(1, 0)?;
+    let line = read_reply_line(reader)?;
+    budget.charge(0, line.len())?;
     let (kind, rest) = line
         .split_at_checked(1)
         .ok_or_else(|| "empty Redis reply".to_string())?;
@@ -388,40 +534,31 @@ pub fn read_reply(reader: &mut impl BufRead) -> Result<RedisReply, String> {
             .parse::<i64>()
             .map(RedisReply::Integer)
             .map_err(|_| "malformed Redis integer reply".to_string()),
-        "$" => {
-            let length: i64 = rest
-                .parse()
-                .map_err(|_| "malformed Redis bulk length".to_string())?;
-            if length < 0 {
+        "$" | "=" | "!" => {
+            // Bulk string, RESP3 verbatim string, blob error.
+            let Some(length) = parse_length(rest, MAX_REPLY_BYTES, "bulk")? else {
                 return Ok(RedisReply::Bulk(None));
-            }
-            let length = length as usize;
-            if length > MAX_REPLY_BYTES {
-                return Err("Redis bulk reply too large".into());
-            }
-            let mut buf = vec![0u8; length + 2];
-            reader
-                .read_exact(&mut buf)
-                .map_err(|e| format!("Redis read failed: {e}"))?;
-            buf.truncate(length);
-            Ok(RedisReply::Bulk(Some(
-                String::from_utf8_lossy(&buf).into_owned(),
-            )))
+            };
+            budget.charge(0, length)?;
+            let buf = read_bulk_body(reader, length)?;
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            Ok(match kind {
+                "!" => RedisReply::Error(text),
+                "=" => RedisReply::Bulk(Some(
+                    // Verbatim strings carry a 3-char format + ':'
+                    // prefix ("txt:..."); strip it for display.
+                    text.get(4..).unwrap_or(&text).to_string(),
+                )),
+                _ => RedisReply::Bulk(Some(text)),
+            })
         }
         "*" => {
-            let count: i64 = rest
-                .parse()
-                .map_err(|_| "malformed Redis array length".to_string())?;
-            if count < 0 {
+            let Some(count) = parse_length(rest, MAX_ARRAY_ITEMS, "array")? else {
                 return Ok(RedisReply::Bulk(None));
-            }
-            let count = count as usize;
-            if count > MAX_ARRAY_ITEMS {
-                return Err("Redis array reply too large".into());
-            }
+            };
             let mut items = Vec::with_capacity(count.min(1024));
             for _ in 0..count {
-                items.push(read_reply(reader)?);
+                items.push(read_reply_inner(reader, depth + 1, budget)?);
             }
             Ok(RedisReply::Array(items))
         }
@@ -429,22 +566,132 @@ pub fn read_reply(reader: &mut impl BufRead) -> Result<RedisReply, String> {
         // we never send HELLO, but parse the common ones
         // instead of desynchronizing.
         "_" => Ok(RedisReply::Bulk(None)),
-        "#" => Ok(RedisReply::Simple(rest.to_string())),
-        "," => Ok(RedisReply::Simple(rest.to_string())),
-        "%" | "~" | ">" => {
-            let count: usize = rest
-                .parse()
-                .map_err(|_| "malformed Redis aggregate length".to_string())?;
-            let pairs = if kind == "%" { count * 2 } else { count };
-            if pairs > MAX_ARRAY_ITEMS {
-                return Err("Redis aggregate reply too large".into());
+        "#" => match rest {
+            "t" | "f" => Ok(RedisReply::Simple(rest.to_string())),
+            _ => Err("malformed Redis boolean reply".into()),
+        },
+        "," => {
+            // Double, including RESP3 inf/-inf/nan spellings.
+            if matches!(rest, "inf" | "-inf" | "nan") || rest.parse::<f64>().is_ok() {
+                Ok(RedisReply::Simple(rest.to_string()))
+            } else {
+                Err("malformed Redis double reply".into())
             }
-            let mut items = Vec::new();
+        }
+        "(" => {
+            // Big number: digits with optional sign only.
+            let digits = rest.strip_prefix('-').unwrap_or(rest);
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                Ok(RedisReply::Simple(rest.to_string()))
+            } else {
+                Err("malformed Redis big-number reply".into())
+            }
+        }
+        "%" | "~" | ">" => {
+            let Some(count) = parse_length(rest, MAX_ARRAY_ITEMS, "aggregate")? else {
+                return Ok(RedisReply::Bulk(None));
+            };
+            let pairs = if kind == "%" {
+                count
+                    .checked_mul(2)
+                    .filter(|total| *total <= MAX_ARRAY_ITEMS)
+                    .ok_or("Redis aggregate reply too large")?
+            } else {
+                count
+            };
+            let mut items = Vec::with_capacity(pairs.min(1024));
             for _ in 0..pairs {
-                items.push(read_reply(reader)?);
+                items.push(read_reply_inner(reader, depth + 1, budget)?);
             }
             Ok(RedisReply::Array(items))
         }
         other => Err(format!("unknown Redis reply type {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn parse(bytes: &[u8]) -> Result<RedisReply, String> {
+        read_reply(&mut Cursor::new(bytes.to_vec()))
+    }
+
+    #[test]
+    fn dangerous_commands_are_blocked() {
+        for command in [
+            "MODULE",
+            "module",
+            "HELLO",
+            "COMMAND",
+            "INFO",
+            "CLIENT",
+            "BLPOP",
+            "XREAD",
+            "PUBLISH",
+            "UNSUBSCRIBE",
+            "EVAL",
+            "FLUSHALL",
+            "EXEC",
+            "",
+            " SET",
+            "SE T",
+        ] {
+            assert!(is_blocked_command(command), "{command:?}");
+        }
+        for command in ["SET", "GET", "HSET", "INCR", "ZADD"] {
+            assert!(!is_blocked_command(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn reply_depth_and_totals_are_capped() {
+        // 200 nested single-item arrays: depth cap, no overflow.
+        let mut deep = Vec::new();
+        for _ in 0..200 {
+            deep.extend_from_slice(b"*1\r\n");
+        }
+        deep.extend_from_slice(b":1\r\n");
+        assert!(parse(&deep).is_err());
+        // Aggregate count overflow must error, not wrap/panic.
+        assert!(parse(b"%9223372036854775807\r\n").is_err());
+        assert!(parse(b"*999999999\r\n").is_err());
+        assert!(parse(b"$999999999\r\n").is_err());
+        assert!(parse(b"%-2\r\n").is_err());
+        // Null aggregate is a null reply, not an error.
+        assert_eq!(parse(b"%-1\r\n").unwrap(), RedisReply::Bulk(None));
+        // Many small items: total item cap.
+        let mut many = format!("*{}\r\n", MAX_TOTAL_ITEMS + 1).into_bytes();
+        for _ in 0..=MAX_TOTAL_ITEMS {
+            many.extend_from_slice(b":1\r\n");
+        }
+        assert!(parse(&many).is_err());
+    }
+
+    #[test]
+    fn reply_framing_is_strict() {
+        assert_eq!(
+            parse(b"$3\r\nabc\r\n").unwrap(),
+            RedisReply::Bulk(Some("abc".to_string()))
+        );
+        // Bad bulk terminator desynchronizes: error.
+        assert!(parse(b"$3\r\nabcXX").is_err());
+        // Overlong simple-string line: error, not truncation.
+        let mut long = vec![b'+'];
+        long.extend_from_slice(&[b'x'; MAX_LINE_BYTES + 10]);
+        long.extend_from_slice(b"\r\n");
+        assert!(parse(&long).is_err());
+        // RESP3 verbatim / blob error / big number.
+        assert_eq!(
+            parse(b"=9\r\ntxt:hello\r\n").unwrap(),
+            RedisReply::Bulk(Some("hello".to_string()))
+        );
+        assert_eq!(
+            parse(b"!4\r\noops\r\n").unwrap(),
+            RedisReply::Error("oops".to_string())
+        );
+        assert!(parse(b"(12x3\r\n").is_err());
+        assert!(parse(b"#x\r\n").is_err());
     }
 }

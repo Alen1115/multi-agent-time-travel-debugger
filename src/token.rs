@@ -43,11 +43,32 @@ pub fn generate_token() -> String {
     crate::util::hex_lower(&hasher.finalize().as_bytes()[..24])
 }
 
+/// Minimum length for an environment-supplied token. A short
+/// override ("sekret", "test", "1234") is brute-forceable by
+/// any local process or rebinding website that can reach the
+/// loopback server, so it is rejected and a fresh token is
+/// generated instead of silently running with a weak one.
+/// The printed URL/instructions carry the generated token, so
+/// the owner still connects; only the weak guess stops working.
+pub const MIN_ENV_TOKEN_LEN: usize = 16;
+
+fn env_token_is_strong(value: &str) -> bool {
+    let value = value.trim();
+    value.chars().count() >= MIN_ENV_TOKEN_LEN
+        // One repeated character is not 16 characters of entropy.
+        && value.chars().any(|c| c != value.chars().next().unwrap_or('\0'))
+        && !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "passwordpassword" | "changemechangeme" | "0123456789abcdef" | "aaaaaaaaaaaaaaaa"
+        )
+}
+
 /// Token from the environment override (tests, stable setups)
-/// or freshly generated. Empty override means generate.
+/// or freshly generated. Empty or weak (<16 chars) override
+/// means generate.
 pub fn token_from_env_or_generate(var: &str) -> String {
     match std::env::var(var) {
-        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
+        Ok(value) if env_token_is_strong(&value) => value.trim().to_string(),
         _ => generate_token(),
     }
 }
@@ -80,5 +101,27 @@ mod tests {
         assert!(token_matches(&a, &a));
         assert!(!token_matches(&a, &b));
         assert!(!token_matches("short", &a));
+    }
+
+    #[test]
+    fn weak_env_token_is_rejected_and_replaced() {
+        // Unique var name: env is process-global and tests run
+        // in parallel.
+        let var = "MATD_TEST_WEAK_TOKEN_XYZ";
+        for weak in [
+            "",
+            "sekret",
+            "123456789012345",
+            "aaaaaaaaaaaaaaaa",
+            "  short  ",
+        ] {
+            std::env::set_var(var, weak);
+            let token = token_from_env_or_generate(var);
+            assert_ne!(token, weak.trim(), "{weak:?} must not be used");
+            assert_eq!(token.len(), 48, "{weak:?} replaced by generated token");
+        }
+        std::env::set_var(var, "a-strong-enough-token-123");
+        assert_eq!(token_from_env_or_generate(var), "a-strong-enough-token-123");
+        std::env::remove_var(var);
     }
 }

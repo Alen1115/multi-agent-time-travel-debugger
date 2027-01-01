@@ -29,6 +29,34 @@ pub struct Variant {
     pub prompt: String,
 }
 
+/// Cap on the recorded base prompt fed into variant
+/// generation (fixed strategies, optimizer command stdin, and
+/// optimizer LLM request alike). A capsule payload can be
+/// megabytes; cloning it into 50 variants or shipping it to an
+/// endpoint unbounded is a memory/cost blow-up.
+pub const MAX_BASE_PROMPT_BYTES: usize = 64 * 1024;
+/// Token/cost ceilings for scoring: self-reported or recorded
+/// numbers beyond this are clamped, never trusted as-is.
+pub const MAX_SCORED_TOKENS: u64 = 1_000_000_000;
+pub const MAX_SCORED_COST_USD: f64 = 1_000_000.0;
+
+/// Truncate a base prompt to [`MAX_BASE_PROMPT_BYTES`] on a
+/// char boundary, marking the cut so a variant never silently
+/// pretends to carry the whole recorded prompt.
+pub fn cap_base_prompt(base_prompt: &str) -> String {
+    if base_prompt.len() <= MAX_BASE_PROMPT_BYTES {
+        return base_prompt.to_string();
+    }
+    let mut end = MAX_BASE_PROMPT_BYTES;
+    while !base_prompt.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n[MATD: base prompt truncated at {MAX_BASE_PROMPT_BYTES} bytes]",
+        &base_prompt[..end]
+    )
+}
+
 const STRATEGIES: &[&str] = &[
     "add explicit output format constraint",
     "add step-by-step reasoning instruction",
@@ -51,6 +79,7 @@ const STRATEGIES: &[&str] = &[
 /// an OOM.
 pub fn generate_variants(base_prompt: &str, count: usize, seed: u64) -> Vec<Variant> {
     const MAX_VARIANTS: usize = 10_000;
+    let base_prompt = cap_base_prompt(base_prompt);
     (0..count.min(MAX_VARIANTS))
         .map(|index| {
             let offset = (seed % STRATEGIES.len() as u64) as usize;
@@ -93,6 +122,15 @@ pub struct VariantResult {
     pub timed_out: bool,
     /// Events the live run produced (0 offline).
     pub events: usize,
+    /// The branch contains an agent self-reported result event
+    /// (`MATD_RESULT_FILE`, marked `matd_self_reported`). Such
+    /// an event can satisfy a pin that explicitly targets
+    /// `matd:result`, but it is not independently verified:
+    /// the PR draft must say so.
+    pub self_reported: bool,
+    /// Pins pass only because of the self-reported event
+    /// (without it, at least one pin breaks).
+    pub self_reported_decisive: bool,
 }
 
 impl VariantResult {
@@ -105,19 +143,48 @@ impl VariantResult {
 }
 
 /// Score a replayed branch: pins first, then cheapest.
+fn is_self_reported(event: &Event) -> bool {
+    event
+        .payload
+        .get("matd_self_reported")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 pub fn evaluate(variant: Variant, branch: &[Event], pins: &PinSet) -> VariantResult {
     let broken = pins.assert_branch(branch).len();
     let profile = profiler::profile(branch);
+    let self_reported = branch.iter().any(is_self_reported);
+    // Decisive = pins pass with the self-reported event but
+    // would break without it. Computed, not assumed.
+    let self_reported_decisive = self_reported
+        && broken == 0
+        && !pins.pins.is_empty()
+        && !pins
+            .assert_branch(
+                &branch
+                    .iter()
+                    .filter(|event| !is_self_reported(event))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+            .is_empty();
     VariantResult {
         variant,
         pins_passed: pins.pins.len() - broken,
         pins_total: pins.pins.len(),
-        tokens: profile.total_tokens,
-        cost_usd: profile.total_cost_usd,
+        tokens: profile.total_tokens.min(MAX_SCORED_TOKENS),
+        cost_usd: if profile.total_cost_usd.is_finite() {
+            profile.total_cost_usd.clamp(0.0, MAX_SCORED_COST_USD)
+        } else {
+            MAX_SCORED_COST_USD
+        },
         live: false,
         exit_code: None,
         timed_out: false,
         events: 0,
+        self_reported,
+        self_reported_decisive,
     }
 }
 
@@ -177,11 +244,22 @@ pub fn pr_draft(failing_step: usize, results: &[VariantResult]) -> String {
                 .max()
                 .unwrap_or(0);
             let fence = "`".repeat(longest_run.max(2) + 1);
+            let trust_note = if winner.self_reported_decisive {
+                "\n\n> Note: the pinned assertions pass only because of the \
+                 agent's self-reported result file (MATD_RESULT_FILE); that \
+                 result and its token count are not independently verified."
+            } else if winner.self_reported {
+                "\n\n> Note: scoring includes the agent's self-reported \
+                 result file (MATD_RESULT_FILE), which is not \
+                 independently verified."
+            } else {
+                ""
+            };
             format!(
                 "## MATD overnight fix\n\n\
                  Production failed at step {failing_step}. {how}\n\n\
                  **Winning variant #{index}** ({strategy}): passes {passed}/{pins} \
-                 pinned assertions, {tokens} tokens (${cost:.4}).\n\n\
+                 pinned assertions, {tokens} tokens (${cost:.4}).{trust_note}\n\n\
                  ### New prompt\n\n{fence}\n{prompt}\n{fence}\n\n\
                  Please review and merge if it looks right. \
                  Regression test: `matd export-test` output attached by CI.\n",
@@ -200,7 +278,7 @@ pub fn pr_draft(failing_step: usize, results: &[VariantResult]) -> String {
                     )
                 },
                 index = winner.variant.index,
-                strategy = winner.variant.strategy,
+                strategy = crate::util::clean_label(&winner.variant.strategy, "variant"),
                 passed = winner.pins_passed,
                 pins = winner.pins_total,
                 tokens = winner.tokens,
@@ -234,5 +312,52 @@ pub fn pr_draft(failing_step: usize, results: &[VariantResult]) -> String {
                 reason = reason,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dag::Dag;
+    use crate::pins::{Pin, PinSet};
+    use serde_json::json;
+
+    #[test]
+    fn base_prompt_is_capped() {
+        let huge = "x".repeat(MAX_BASE_PROMPT_BYTES * 3);
+        let variants = generate_variants(&huge, 3, 42);
+        assert!(variants
+            .iter()
+            .all(|v| v.prompt.len() < MAX_BASE_PROMPT_BYTES + 256));
+        assert!(variants[0].prompt.contains("base prompt truncated"));
+        // Multibyte boundary: no panic, valid UTF-8.
+        let unicode = "é".repeat(MAX_BASE_PROMPT_BYTES);
+        assert!(cap_base_prompt(&unicode).len() <= MAX_BASE_PROMPT_BYTES + 128);
+    }
+
+    #[test]
+    fn self_reported_result_is_marked_decisive_and_capped() {
+        let mut pins = PinSet::default();
+        pins.add(Pin {
+            agent: "agent".into(),
+            kind: "matd:result".into(),
+            payload_subset: json!({"ok": true}),
+            note: String::new(),
+        });
+        let mut dag = Dag::new();
+        dag.record(
+            "agent",
+            "matd:result",
+            &[],
+            json!({"ok": true, "tokens": 999_999_999_999u64, "matd_self_reported": true}),
+        );
+        let variant = generate_variants("base", 1, 42).remove(0);
+        let result = evaluate_live(variant, dag.events(), &pins, Some(0), false);
+        assert!(result.self_reported);
+        assert!(result.self_reported_decisive);
+        assert_eq!(result.tokens, MAX_SCORED_TOKENS);
+        let draft = pr_draft(0, &[result]);
+        assert!(draft.contains("self-reported"), "{draft}");
+        assert!(draft.contains("not independently verified"), "{draft}");
     }
 }

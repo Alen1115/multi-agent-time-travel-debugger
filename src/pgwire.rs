@@ -4,7 +4,9 @@
 //! driver dependency.
 //!
 //! Supported, honestly: startup, cleartext / MD5 /
-//! SCRAM-SHA-256 password auth (Postgres' default), optional
+//! SCRAM-SHA-256 password auth (Postgres' default; cleartext
+//! and MD5 only over negotiated TLS or explicit
+//! `sslmode=disable`, never on a `prefer` fallback), optional
 //! TLS (`sslmode=prefer|require|disable`; certificates are
 //! verified against the Mozilla roots plus `MATD_UPSTREAM_CA`
 //! when set), simple queries with text-format rows, and the
@@ -25,8 +27,20 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::time::Duration;
 
-const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ROWS: usize = 10_000;
+/// Retained row bytes per query (debugging view, not export).
+const MAX_ROW_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CELL_BYTES: usize = 1024 * 1024;
+/// Startup/auth exchange bounds: a hostile or broken server
+/// must not keep the client in the auth loop forever with an
+/// endless stream of notices or repeated auth requests.
+const MAX_STARTUP_MESSAGES: usize = 1024;
+const MAX_STARTUP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_AUTH_REQUESTS: usize = 8;
+/// Whole simple-query bounds while draining to ReadyForQuery.
+const MAX_QUERY_MESSAGES: usize = 2_000_000;
+const MAX_QUERY_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SslMode {
@@ -51,6 +65,9 @@ pub struct PgConfig {
 /// defaults libpq uses, so a password never has to sit in a
 /// shell argument if the owner prefers the environment.
 pub fn parse_pg_url(url: &str) -> Result<PgConfig, String> {
+    if url.len() > 8192 || url.contains(['\0', '\r', '\n']) {
+        return Err("postgres URL too long or contains control characters".to_string());
+    }
     let rest = url
         .strip_prefix("postgres://")
         .or_else(|| url.strip_prefix("postgresql://"))
@@ -89,20 +106,59 @@ pub fn parse_pg_url(url: &str) -> Result<PgConfig, String> {
         crate::optimizer::parse_host_port(host_port, 5432)?
     };
     let mut ssl_mode = SslMode::Prefer;
+    let mut sslmode_seen = false;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
-        if let Some((key, value)) = pair.split_once('=') {
-            match (key, value) {
-                ("sslmode", "disable") => ssl_mode = SslMode::Disable,
-                ("sslmode", "prefer") => ssl_mode = SslMode::Prefer,
-                // verify-ca / verify-full collapse to Require
-                // here: rustls always verifies chain + hostname.
-                ("sslmode", "require" | "verify-ca" | "verify-full") => ssl_mode = SslMode::Require,
-                ("sslmode", other) => {
-                    return Err(format!("unsupported sslmode={other}"));
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (
+                crate::util::percent_decode(key).to_ascii_lowercase(),
+                Some(crate::util::percent_decode(value)),
+            ),
+            None => (crate::util::percent_decode(pair).to_ascii_lowercase(), None),
+        };
+        match key.as_str() {
+            "sslmode" => {
+                // Duplicate sslmode must not be last-wins: a URL
+                // pasted from somewhere untrusted could carry
+                // sslmode=require first (what the owner reads)
+                // and sslmode=disable second (what would run).
+                if sslmode_seen {
+                    return Err("duplicate sslmode in postgres URL".to_string());
                 }
-                _ => {}
+                sslmode_seen = true;
+                ssl_mode = match value.as_deref() {
+                    Some("disable") => SslMode::Disable,
+                    Some("prefer") => SslMode::Prefer,
+                    // verify-ca / verify-full collapse to Require
+                    // here: rustls always verifies chain + hostname.
+                    Some("require" | "verify-ca" | "verify-full") => SslMode::Require,
+                    Some(other) => {
+                        return Err(format!("unsupported sslmode={other}"));
+                    }
+                    None => return Err("sslmode in postgres URL has no value".to_string()),
+                };
             }
+            // libpq lets query parameters override the authority
+            // (host/user/password/...). Silently ignoring them
+            // would connect somewhere other than the URL says.
+            "host" | "hostaddr" | "port" | "user" | "password" | "dbname" | "sslcert"
+            | "sslkey" | "sslrootcert" | "sslpassword" | "channel_binding" | "gssencmode"
+            | "service" | "options" | "passfile" => {
+                return Err(format!(
+                    "postgres URL query parameter {key}= is not supported; \
+                     put it in the URL authority instead"
+                ));
+            }
+            _ => {}
         }
+    }
+    if user.len() > 512
+        || database.len() > 512
+        || host.len() > 512
+        || password.as_ref().is_some_and(|p| p.len() > 4096)
+        || user.contains('\0')
+        || database.contains('\0')
+    {
+        return Err("postgres URL component too long or contains NUL".to_string());
     }
     Ok(PgConfig {
         host,
@@ -121,6 +177,9 @@ pub fn parse_pg_url(url: &str) -> Result<PgConfig, String> {
 pub struct PgTxSandbox {
     stream: MaybeTls,
     plan: TxSandbox,
+    /// True only when TLS was actually negotiated (not merely
+    /// preferred): gates cleartext/MD5 password auth.
+    tls_active: bool,
     /// Server-reported transaction status from ReadyForQuery:
     /// 'I' idle, 'T' in transaction, 'E' aborted transaction.
     tx_status: u8,
@@ -130,6 +189,8 @@ struct QueryOutcome {
     rows: Vec<Vec<String>>,
     command_tag: Option<String>,
     error: Option<String>,
+    /// Rows/cells were dropped or clipped by the byte caps.
+    truncated: bool,
 }
 
 impl PgTxSandbox {
@@ -159,6 +220,7 @@ impl PgTxSandbox {
         })?;
         let _ = tcp.set_nodelay(true);
         let mut stream = MaybeTls::Plain(tcp);
+        let mut tls_active = false;
         stream.set_timeouts(Duration::from_secs(120));
         if config.ssl_mode != SslMode::Disable {
             // SSLRequest: length 8, code 80877103. Server
@@ -179,6 +241,7 @@ impl PgTxSandbox {
                         unreachable!("stream starts plain")
                     };
                     stream = crate::util::tls_upgrade(tcp, &config.host)?;
+                    tls_active = true;
                     stream.set_timeouts(Duration::from_secs(120));
                 }
                 b'N' if config.ssl_mode == SslMode::Prefer => {}
@@ -198,6 +261,7 @@ impl PgTxSandbox {
         let mut sandbox = Self {
             stream,
             plan: TxSandbox::new(),
+            tls_active,
             tx_status: b'I',
         };
         sandbox.startup(config)?;
@@ -207,6 +271,13 @@ impl PgTxSandbox {
     }
 
     fn startup(&mut self, config: &PgConfig) -> Result<(), String> {
+        if config.user.len() > 512
+            || config.database.len() > 512
+            || config.user.contains('\0')
+            || config.database.contains('\0')
+        {
+            return Err("Postgres user/database too long or contains NUL".to_string());
+        }
         let mut body = Vec::new();
         body.extend_from_slice(&196608u32.to_be_bytes()); // protocol 3.0
         for (key, value) in [
@@ -227,20 +298,54 @@ impl PgTxSandbox {
         self.stream
             .write_all(&message)
             .map_err(|e| format!("Postgres startup failed: {e}"))?;
-        // Auth exchange until ReadyForQuery.
+        // Auth exchange until ReadyForQuery, bounded in
+        // messages, bytes, and auth requests.
         let mut scram: Option<ScramState> = None;
+        let mut messages = 0usize;
+        let mut bytes = 0usize;
+        let mut auth_requests = 0usize;
         loop {
             let (kind, payload) = self.read_message()?;
+            messages += 1;
+            bytes = bytes.saturating_add(payload.len());
+            if messages > MAX_STARTUP_MESSAGES || bytes > MAX_STARTUP_BYTES {
+                return Err("Postgres startup exchange exceeded bounds".to_string());
+            }
             match kind {
                 b'R' => {
+                    auth_requests += 1;
+                    if auth_requests > MAX_AUTH_REQUESTS {
+                        return Err("Postgres asked for authentication too many times".to_string());
+                    }
                     let code = read_u32(&payload, 0)?;
                     match code {
                         0 => {} // AuthenticationOk
                         3 => {
+                            // Cleartext password only over TLS, or
+                            // when the owner explicitly chose
+                            // sslmode=disable. With sslmode=prefer
+                            // a MITM can answer 'N' to SSLRequest
+                            // and then harvest the password here.
+                            if !password_auth_allowed(self.tls_active, &config.ssl_mode) {
+                                return Err(
+                                    "Postgres asked for a cleartext password without TLS; \
+                                     refusing (use sslmode=require, or sslmode=disable \
+                                     explicitly if this server is trusted without TLS)"
+                                        .to_string(),
+                                );
+                            }
                             let password = require_password(config)?;
                             self.send_password(password)?;
                         }
                         5 => {
+                            // MD5 response is password-equivalent
+                            // for this server; same rule as cleartext.
+                            if !password_auth_allowed(self.tls_active, &config.ssl_mode) {
+                                return Err("Postgres asked for MD5 password auth without TLS; \
+                                     refusing (use sslmode=require, or sslmode=disable \
+                                     explicitly if this server is trusted without TLS)"
+                                    .to_string());
+                            }
                             let password = require_password(config)?;
                             let salt = payload.get(4..8).ok_or("malformed MD5 auth request")?;
                             let inner = md5_hex(format!("{password}{}", config.user).as_bytes());
@@ -347,20 +452,44 @@ impl PgTxSandbox {
             rows: Vec::new(),
             command_tag: None,
             error: None,
+            truncated: false,
         };
+        let mut messages = 0usize;
+        let mut bytes = 0usize;
+        let mut row_bytes = 0usize;
         loop {
             let (kind, payload) = self.read_message()?;
+            messages += 1;
+            bytes = bytes.saturating_add(payload.len());
+            if messages > MAX_QUERY_MESSAGES || bytes > MAX_QUERY_BYTES {
+                // Giving up desynchronizes the connection, but
+                // draining an unbounded stream is worse; the
+                // sandbox must be discarded after this error.
+                return Err("Postgres query response exceeded bounds; \
+                            discard this sandbox connection"
+                    .to_string());
+            }
             match kind {
                 b'D' => {
-                    if outcome.rows.len() < MAX_ROWS {
-                        outcome.rows.push(parse_data_row(&payload)?);
+                    // Drain every row to stay synchronized, but
+                    // retain only up to the row/byte caps.
+                    if outcome.rows.len() < MAX_ROWS && row_bytes < MAX_ROW_BYTES {
+                        let (row, clipped) = parse_data_row(&payload, MAX_ROW_BYTES - row_bytes)?;
+                        row_bytes =
+                            row_bytes.saturating_add(row.iter().map(String::len).sum::<usize>());
+                        outcome.truncated |= clipped;
+                        outcome.rows.push(row);
+                    } else {
+                        outcome.truncated = true;
                     }
                 }
                 b'C' => {
+                    let tag = String::from_utf8_lossy(&payload);
                     outcome.command_tag = Some(
-                        String::from_utf8_lossy(&payload)
-                            .trim_end_matches('\0')
-                            .to_string(),
+                        crate::util::strip_unsafe_display(tag.trim_end_matches('\0'))
+                            .chars()
+                            .take(256)
+                            .collect(),
                     );
                 }
                 b'E' => outcome.error = Some(parse_error(&payload)),
@@ -424,12 +553,19 @@ impl PgTxSandbox {
         let before = self.plan.recorded().len();
         let forward = self.plan.record_write(sql);
         if forward == BLOCKED_STATEMENT {
-            return Err("blocked statement (transaction control or multi-statement)".into());
+            return Err("blocked statement (transaction control, multi-statement, \
+                        or an effect that escapes the sandbox)"
+                .into());
         }
-        let outcome = self.simple_query(&forward)?;
+        let mut outcome = self.simple_query(&forward)?;
         if let Some(error) = outcome.error {
             self.plan.truncate_recorded(before);
             return Err(error);
+        }
+        if outcome.truncated {
+            outcome
+                .rows
+                .push(vec!["<truncated: row byte cap>".to_string()]);
         }
         Ok(outcome.rows)
     }
@@ -468,6 +604,14 @@ impl Drop for PgTxSandbox {
     }
 }
 
+/// Cleartext/MD5 password auth is allowed only over an
+/// actually-negotiated TLS connection, or when the owner
+/// explicitly configured `sslmode=disable` (a deliberate
+/// trusted-plain choice, distinct from `prefer` falling back).
+fn password_auth_allowed(tls_active: bool, ssl_mode: &SslMode) -> bool {
+    tls_active || *ssl_mode == SslMode::Disable
+}
+
 fn require_password(config: &PgConfig) -> Result<&str, String> {
     config.password.as_deref().ok_or_else(|| {
         "Postgres asks for a password: put it in the URL or set PGPASSWORD".to_string()
@@ -492,7 +636,13 @@ fn parse_error(payload: &[u8]) -> String {
         let Some(end) = rest[1..].iter().position(|&b| b == 0) else {
             break;
         };
-        let value = String::from_utf8_lossy(&rest[1..1 + end]).into_owned();
+        // Server text is untrusted display input: strip terminal
+        // escapes and cap each field before it reaches a log.
+        let value: String =
+            crate::util::strip_unsafe_display(&String::from_utf8_lossy(&rest[1..1 + end]))
+                .chars()
+                .take(2048)
+                .collect();
         match field {
             b'S' | b'V' => severity = value,
             b'C' => code = value,
@@ -510,26 +660,47 @@ fn parse_error(payload: &[u8]) -> String {
     }
 }
 
-fn parse_data_row(payload: &[u8]) -> Result<Vec<String>, String> {
+/// Parse one DataRow retaining at most `budget` bytes of cell
+/// text (and at most MAX_CELL_BYTES per cell). Returns the row
+/// plus whether anything was clipped. The payload itself was
+/// already bounded by the message cap; this bounds what the
+/// caller keeps across many rows.
+fn parse_data_row(payload: &[u8], budget: usize) -> Result<(Vec<String>, bool), String> {
     if payload.len() < 2 {
         return Err("malformed DataRow".into());
     }
     let columns = u16::from_be_bytes([payload[0], payload[1]]) as usize;
     let mut offset = 2;
-    let mut cells = Vec::with_capacity(columns);
+    let mut cells = Vec::with_capacity(columns.min(1024));
+    let mut remaining = budget;
+    let mut clipped = false;
     for _ in 0..columns {
         let length = read_u32(payload, offset)? as i32;
         offset += 4;
         if length < 0 {
             cells.push("NULL".to_string());
+            remaining = remaining.saturating_sub(4);
         } else {
-            let end = offset + length as usize;
+            let end = offset
+                .checked_add(length as usize)
+                .ok_or("malformed DataRow cell")?;
             let bytes = payload.get(offset..end).ok_or("malformed DataRow cell")?;
-            cells.push(String::from_utf8_lossy(bytes).into_owned());
+            let keep = bytes.len().min(MAX_CELL_BYTES).min(remaining);
+            if keep < bytes.len() {
+                clipped = true;
+                cells.push(format!(
+                    "{}<truncated: {} bytes total>",
+                    String::from_utf8_lossy(&bytes[..keep]),
+                    bytes.len()
+                ));
+            } else {
+                cells.push(String::from_utf8_lossy(bytes).into_owned());
+            }
+            remaining = remaining.saturating_sub(keep);
             offset = end;
         }
     }
-    Ok(cells)
+    Ok((cells, clipped))
 }
 
 /// Rows affected from a CommandComplete tag: `INSERT 0 3`,
@@ -587,7 +758,13 @@ impl ScramState {
         if !server_nonce.starts_with(client_nonce) || server_nonce.len() <= client_nonce.len() {
             return Err("SCRAM server nonce does not extend client nonce".into());
         }
+        if server_nonce.len() > 512 {
+            return Err("SCRAM server nonce too long".into());
+        }
         let salt = crate::util::base64_decode(&salt.ok_or("SCRAM server-first missing salt")?)?;
+        if salt.len() > 1024 {
+            return Err("SCRAM salt too long".into());
+        }
         let iterations = iterations.ok_or("SCRAM server-first missing iteration count")?;
         if iterations == 0 || iterations > 1_000_000 {
             return Err(format!("SCRAM iteration count {iterations} out of bounds"));
@@ -755,4 +932,71 @@ fn md5_k() -> [u32; 64] {
         *slot = (((i + 1) as f64).sin().abs() * 4294967296.0) as u32;
     }
     k
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_sslmode_is_rejected_not_last_wins() {
+        for url in [
+            "postgres://u@h/db?sslmode=require&sslmode=disable",
+            "postgres://u@h/db?sslmode=disable&sslmode=require",
+            "postgres://u@h/db?SSLMODE=require&sslmode=disable",
+            "postgres://u@h/db?%73slmode=require&sslmode=disable",
+            "postgres://u@h/db?sslmode",
+            "postgres://u@h/db?host=evil.example&sslmode=require",
+            "postgres://u@h/db?password=hunter2",
+        ] {
+            assert!(parse_pg_url(url).is_err(), "{url}");
+        }
+        let config = parse_pg_url("postgres://u@h/db?sslmode=require&application_name=x").unwrap();
+        assert_eq!(config.ssl_mode, SslMode::Require);
+    }
+
+    #[test]
+    fn cleartext_password_needs_tls_or_explicit_disable() {
+        assert!(password_auth_allowed(true, &SslMode::Prefer));
+        assert!(password_auth_allowed(true, &SslMode::Require));
+        assert!(password_auth_allowed(false, &SslMode::Disable));
+        assert!(!password_auth_allowed(false, &SslMode::Prefer));
+        assert!(!password_auth_allowed(false, &SslMode::Require));
+    }
+
+    #[test]
+    fn data_row_byte_budget_clips_cells() {
+        // One column, 100-byte cell, budget 10.
+        let mut payload = vec![0u8, 1];
+        payload.extend_from_slice(&100u32.to_be_bytes());
+        payload.extend_from_slice(&[b'x'; 100]);
+        let (row, clipped) = parse_data_row(&payload, 10).unwrap();
+        assert!(clipped);
+        assert!(row[0].contains("truncated: 100 bytes total"), "{}", row[0]);
+        assert!(row[0].len() < 60);
+        // Within budget: untouched.
+        let (row, clipped) = parse_data_row(&payload, 1000).unwrap();
+        assert!(!clipped);
+        assert_eq!(row[0].len(), 100);
+        // Malformed lengths error instead of panicking
+        // (-1 is a legitimate NULL, so use an overlong cell).
+        assert!(parse_data_row(&[0, 1, 0, 0, 0, 50, b'x'], 10).is_err());
+        let (row, _) = parse_data_row(&[0, 1, 0xff, 0xff, 0xff, 0xff], 10).unwrap();
+        assert_eq!(row, vec!["NULL".to_string()]);
+    }
+
+    #[test]
+    fn server_error_text_is_sanitized_and_capped() {
+        let mut payload = Vec::new();
+        payload.push(b'S');
+        payload.extend_from_slice(b"ERROR\0");
+        payload.push(b'M');
+        payload.extend_from_slice(b"bad \x1b[31mred\x1b[0m ");
+        payload.extend_from_slice(&[b'y'; 5000]);
+        payload.push(0);
+        payload.push(0);
+        let text = parse_error(&payload);
+        assert!(!text.contains('\x1b'), "{text}");
+        assert!(text.len() < 2200, "{}", text.len());
+    }
 }

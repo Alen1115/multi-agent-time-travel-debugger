@@ -26,7 +26,7 @@ fn wait_for_port(port: u16) {
 fn proxy_post(proxy_port: u16, target_port: u16, amount: u64) -> String {
     let body = format!("{{\"amount\":{amount}}}");
     let request = format!(
-        "POST http://127.0.0.1:{target_port}/charge HTTP/1.1\r\nhost: 127.0.0.1:{target_port}\r\nproxy-authorization: Bearer test-token\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        "POST http://127.0.0.1:{target_port}/charge HTTP/1.1\r\nhost: 127.0.0.1:{target_port}\r\nproxy-authorization: Bearer test-token-0123456789\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
         body.len(),
         body
     );
@@ -89,7 +89,7 @@ fn http_proxy_records_then_replays_without_hitting_server() {
             "--agent",
             "A",
         ])
-        .env("MATD_PROXY_TOKEN", "test-token")
+        .env("MATD_PROXY_TOKEN", "test-token-0123456789")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -116,7 +116,7 @@ fn http_proxy_records_then_replays_without_hitting_server() {
             "--agent",
             "A",
         ])
-        .env("MATD_PROXY_TOKEN", "test-token")
+        .env("MATD_PROXY_TOKEN", "test-token-0123456789")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

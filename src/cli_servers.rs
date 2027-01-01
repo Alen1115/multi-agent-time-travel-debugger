@@ -334,6 +334,22 @@ pub(crate) fn run_otel(args: &[String]) {
             _ => usage_exit(USAGE),
         }
     }
+    // Load the existing capsule first: starting from an empty
+    // session and saving on the first export would silently
+    // overwrite everything recorded before this run. A capsule
+    // that exists but cannot be loaded is a hard error for the
+    // same reason.
+    let initial_session = if capsule.exists() {
+        load_capsule(&capsule).unwrap_or_else(|e| {
+            eprintln!(
+                "failed to load existing capsule {}: {e}; refusing to overwrite it",
+                capsule.display()
+            );
+            std::process::exit(1);
+        })
+    } else {
+        Session::default()
+    };
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
         eprintln!("cannot bind 127.0.0.1:{port}: {e}");
         std::process::exit(1);
@@ -343,7 +359,7 @@ pub(crate) fn run_otel(args: &[String]) {
     eprintln!(
         "MATD OTel receiver on 127.0.0.1:{port} (OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:{port} OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20{otel_token})"
     );
-    let session = std::sync::Arc::new(std::sync::Mutex::new(Session::default()));
+    let session = std::sync::Arc::new(std::sync::Mutex::new(initial_session));
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let session = session.clone();
@@ -366,6 +382,24 @@ fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
             None
         }
     })
+}
+
+fn header_count(headers: &str, name: &str) -> usize {
+    headers
+        .lines()
+        .skip(1)
+        .filter(|line| {
+            line.split_once(':')
+                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+        })
+        .count()
+}
+
+/// A payload is a trace export only if it is an object with a
+/// `resourceSpans` array. Metrics/logs exports and arbitrary
+/// JSON must not be ingested (or trigger a capsule save).
+fn is_trace_payload(payload: &Value) -> bool {
+    payload.get("resourceSpans").is_some_and(Value::is_array)
 }
 
 fn handle_otel_connection(
@@ -404,6 +438,37 @@ fn handle_otel_connection(
             respond(&mut stream, "431 Request Header Fields Too Large");
             return;
         }
+    }
+    // Only the OTLP trace endpoint ingests. Other methods/paths
+    // (health checks, metrics/logs exports to /v1/metrics etc.)
+    // must not reach ingest or trigger a capsule save.
+    let mut request_parts = headers.lines().next().unwrap_or("").split_whitespace();
+    let method = request_parts.next().unwrap_or("");
+    let path = request_parts.next().unwrap_or("");
+    let path = path.split('?').next().unwrap_or("");
+    if method != "POST" || path != "/v1/traces" {
+        respond(&mut stream, "404 Not Found");
+        return;
+    }
+    // Duplicate framing/auth headers are request-smuggling
+    // shape; first-wins parsing would hide the second value.
+    for name in [
+        "content-length",
+        "transfer-encoding",
+        "content-type",
+        "authorization",
+        "x-matd-token",
+    ] {
+        if header_count(&headers, name) > 1 {
+            respond(&mut stream, "400 Bad Request");
+            return;
+        }
+    }
+    if header_value(&headers, "transfer-encoding").is_some()
+        && header_value(&headers, "content-length").is_some()
+    {
+        respond(&mut stream, "400 Bad Request");
+        return;
     }
     // Block DNS-rebinding (non-loopback Host) and cross-site
     // form POSTs (which cannot set application/json).
@@ -524,15 +589,50 @@ fn handle_otel_connection(
             return;
         }
     };
+    if !is_trace_payload(&payload) {
+        // Valid JSON, wrong signal: honest 400, and above all
+        // no capsule save overwriting recorded traces.
+        respond(&mut stream, "400 Bad Request");
+        return;
+    }
     {
         let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
         let added = matd::otel::ingest_otlp(&mut guard, &payload);
         eprintln!("otel: +{added} spans");
-        if let Err(e) = save_capsule(&guard, &capsule, true) {
-            eprintln!("otel: failed to save capsule: {e}");
-            respond(&mut stream, "500 Internal Server Error");
-            return;
+        // Empty export (resourceSpans: [] or no spans): nothing
+        // changed, so do not rewrite the capsule at all.
+        if added > 0 {
+            if let Err(e) = save_capsule(&guard, &capsule, true) {
+                eprintln!("otel: failed to save capsule: {e}");
+                respond(&mut stream, "500 Internal Server Error");
+                return;
+            }
         }
     }
     respond(&mut stream, "200 OK");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_payload_shape_is_required() {
+        assert!(is_trace_payload(&serde_json::json!({"resourceSpans": []})));
+        assert!(!is_trace_payload(
+            &serde_json::json!({"resourceMetrics": []})
+        ));
+        assert!(!is_trace_payload(&serde_json::json!({"resourceSpans": {}})));
+        assert!(!is_trace_payload(&serde_json::json!([])));
+        assert!(!is_trace_payload(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn duplicate_headers_are_counted() {
+        let headers = "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                       Content-Length: 2\r\ncontent-length: 999\r\n";
+        assert_eq!(header_count(headers, "content-length"), 2);
+        assert_eq!(header_count(headers, "host"), 1);
+        assert_eq!(header_count(headers, "authorization"), 0);
+    }
 }

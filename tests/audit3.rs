@@ -89,7 +89,7 @@ fn ui_and_otel_require_token() {
     let _ui = Server(
         Command::new(bin)
             .args(["ui", "--port", &ui_port.to_string()])
-            .env("MATD_UI_TOKEN", "sekret")
+            .env("MATD_UI_TOKEN", "sekret-0123456789abc")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -108,14 +108,16 @@ fn ui_and_otel_require_token() {
     assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
     let ok = raw_http(
         ui_port,
-        &format!("GET /api/session?token=sekret HTTP/1.1\r\nHost: 127.0.0.1:{ui_port}\r\n\r\n"),
+        &format!("GET /api/session?token=sekret-0123456789abc HTTP/1.1\r\nHost: 127.0.0.1:{ui_port}\r\n\r\n"),
     );
     assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
-    assert!(ok.to_lowercase().contains("set-cookie: matd_token=sekret"));
+    assert!(ok
+        .to_lowercase()
+        .contains("set-cookie: matd_token=sekret-0123456789abc"));
     let cookie = raw_http(
         ui_port,
         &format!(
-            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{ui_port}\r\nCookie: matd_token=sekret\r\n\r\n"
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{ui_port}\r\nCookie: matd_token=sekret-0123456789abc\r\n\r\n"
         ),
     );
     assert!(cookie.starts_with("HTTP/1.1 200"), "{cookie}");
@@ -134,7 +136,7 @@ fn ui_and_otel_require_token() {
                 "--capsule",
                 capsule.to_str().unwrap(),
             ])
-            .env("MATD_OTEL_TOKEN", "sekret")
+            .env("MATD_OTEL_TOKEN", "sekret-0123456789abc")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -171,7 +173,7 @@ fn proxy_requires_token() {
             "--port",
             &proxy_port.to_string(),
         ])
-        .env("MATD_PROXY_TOKEN", "sekret")
+        .env("MATD_PROXY_TOKEN", "sekret-0123456789abc")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

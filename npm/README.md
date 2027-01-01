@@ -558,7 +558,7 @@ needs the caller to use the scheduler timeout/abandon path.
 ## Run
 
 ```sh
-cargo test            # 176 tests: core, capsule, MCP, proxy, red-team,
+cargo test            # 225 tests: core, capsule, MCP, proxy, red-team,
                       # scheduler, copy-on-write
 cargo run             # tiny demo: causal read pinning + replayed charge
 

@@ -8,126 +8,115 @@ use std::collections::BTreeMap;
 /// Classify an MCP tool by name. Unknown tools default to Dangerous:
 /// during replay they stop at a breakpoint rather than silently
 /// executing something nobody vetted.
+///
+/// Segment-based, not substring: "already_done" contains
+/// "read" and "checkout" contains "check", but neither is a
+/// read-only tool. Dangerous verbs match in any inflection
+/// and include share/export/notify/push/archive/trade/merge/
+/// follow/sell/confirm: a leading read verb must not launder
+/// a later action ("search_and_exfiltrate", "read_and_share",
+/// "list_and_archive" are not read-only tools), so any
+/// dangerous segment anywhere wins over the read lead.
 pub fn classify_tool(name: &str) -> EffectClass {
-    // Segment-based, not substring: "already_done" contains
-    // "read" and "checkout" contains "check", but neither is a
-    // read-only tool. Split on separators and camelCase humps.
-    let mut segments: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let chars: Vec<char> = name.chars().collect();
-    for (i, ch) in chars.iter().enumerate() {
-        let ch = *ch;
-        if ch.is_ascii_alphanumeric() {
-            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
-            if ch.is_ascii_uppercase()
-                && current.chars().last().is_some_and(|c| {
-                    c.is_ascii_lowercase() || (c.is_ascii_uppercase() && next_lower)
-                })
-            {
-                segments.push(current.to_lowercase());
-                current = String::new();
-            }
-            current.push(ch);
-        } else if !current.is_empty() {
-            segments.push(current.to_lowercase());
-            current = String::new();
-        }
-    }
-    if !current.is_empty() {
-        segments.push(current.to_lowercase());
+    // Extra tool-only verbs. "email"/"message" are deliberately
+    // absent: read_email / get_messages are reads, and
+    // send_email / message_user are caught by "send" or by
+    // the unknown-tool default.
+    const EXTRA: &[&str] = &["put", "append", "unlink", "chmod", "chown", "symlink"];
+    let segments = crate::effects::split_segments(name);
+    if segments
+        .iter()
+        .any(|s| crate::effects::segment_is_dangerous(s, EXTRA))
+        || segments.iter().any(|s| {
+            crate::effects::segment_has_glued_dangerous(s, crate::effects::DANGEROUS_VERBS)
+                || crate::effects::segment_has_glued_dangerous(s, EXTRA)
+        })
+    {
+        return EffectClass::Dangerous;
     }
     const READ_ONLY: &[&str] = &[
         "read", "get", "list", "search", "fetch", "query", "view", "describe", "check", "find",
-        "show", "inspect", "load",
+        "show", "inspect", "load", "lookup", "retrieve", "count", "exists",
     ];
-    const DANGEROUS: &[&str] = &[
-        "delete",
-        "remove",
-        "send",
-        "charge",
-        "pay",
-        "transfer",
-        "execute",
-        "exec",
-        "run",
-        "shell",
-        "eval",
-        "write",
-        "create",
-        "update",
-        "post",
-        "publish",
-        "deploy",
-        "upload",
-        "move",
-        "rename",
-        "edit",
-        "patch",
-        "insert",
-        "drop",
-        "truncate",
-        "kill",
-        "grant",
-        "revoke",
-        "approve",
-        "sign",
-        "mint",
-        "buy",
-        "sell",
-        "book",
-        "cancel",
-        "refund",
-        "withdraw",
-        "deposit",
-        "checkout",
-        "billing",
-        "subscribe",
-        "payout",
-        "broadcast",
-        // A leading read verb must not launder a later action:
-        // "search_and_exfiltrate", "read_and_forward",
-        // "list_and_purge" are not read-only tools.
-        "exfiltrate",
-        "leak",
-        "forward",
-        "purge",
-        "destroy",
-        "wipe",
-        "erase",
-        "terminate",
-        "modify",
-        "reset",
-        "clear",
-        "flush",
-        "reboot",
-        "shutdown",
-        "install",
-        "uninstall",
-        "enable",
-        "disable",
-        "lock",
-        "unlock",
-        "invite",
-        "set",
-        "put",
-        "add",
-        "append",
-    ];
-    if segments.iter().any(|s| DANGEROUS.contains(&s.as_str()))
-        || segments
-            .iter()
-            .any(|s| crate::effects::segment_has_glued_dangerous(s, DANGEROUS))
-    {
-        EffectClass::Dangerous
-    } else if segments
+    if segments
         .first()
         .is_some_and(|s| READ_ONLY.contains(&s.as_str()))
     {
-        // Read-only verb must lead: "search_and_exfiltrate"
-        // style names do not get a free pass from a later word.
         EffectClass::ReadOnly
     } else {
         EffectClass::Dangerous
+    }
+}
+
+/// Classify a tool call by name AND arguments. A read-named
+/// tool carrying a dangerous payload is dangerous:
+/// run_query {"sql": "DELETE FROM users"}, fetch_url
+/// {"url": "https://x/charge"}, admin {"operation": "purge"},
+/// generic {"action": "share"}. Arguments can only upgrade
+/// to Dangerous, never downgrade a dangerous tool name.
+pub fn classify_tool_call(name: &str, arguments: &Value) -> EffectClass {
+    if classify_tool(name) == EffectClass::Dangerous {
+        return EffectClass::Dangerous;
+    }
+    match crate::effects::classify_body(arguments) {
+        Some(EffectClass::Dangerous) => EffectClass::Dangerous,
+        _ => EffectClass::ReadOnly,
+    }
+}
+
+/// Redact secret-looking values before arguments land in the
+/// DAG/capsule. The gateway hash still uses the original
+/// arguments; only the recorded event is scrubbed.
+fn redact_arguments(value: &Value, depth: usize) -> Value {
+    if depth > 32 {
+        return json!("[redacted: too deep]");
+    }
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, child) in map {
+                let key_norm: String = key
+                    .to_ascii_lowercase()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                if matches!(
+                    key_norm.as_str(),
+                    "password"
+                        | "passwd"
+                        | "secret"
+                        | "token"
+                        | "accesstoken"
+                        | "refreshtoken"
+                        | "apikey"
+                        | "authorization"
+                        | "cookie"
+                        | "privatekey"
+                        | "clientsecret"
+                        | "session"
+                        | "sessionid"
+                        | "credential"
+                        | "credentials"
+                        | "auth"
+                ) || key_norm.ends_with("password")
+                    || key_norm.ends_with("secret")
+                    || key_norm.ends_with("token")
+                    || key_norm.ends_with("apikey")
+                {
+                    out.insert(key.clone(), json!("[redacted]"));
+                } else {
+                    out.insert(key.clone(), redact_arguments(child, depth + 1));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_arguments(item, depth + 1))
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }
 
@@ -225,13 +214,17 @@ impl McpRelay {
         let has_id = message.get("id").is_some();
 
         if method != "tools/call" {
+            // resources/read is NOT safe in replay: it reads
+            // live files/DB rows that were never taped, so
+            // forwarding it touches the real world during a
+            // replay that promised not to. It is blocked like
+            // any unknown method (record mode still forwards).
             const KNOWN_SAFE: &[&str] = &[
                 "initialize",
                 "notifications/initialized",
                 "ping",
                 "tools/list",
                 "resources/list",
-                "resources/read",
                 "prompts/list",
                 "prompts/get",
             ];
@@ -273,7 +266,7 @@ impl McpRelay {
             method: "MCP".to_string(),
             target: tool.clone(),
             body: arguments.clone(),
-            class: classify_tool(&tool),
+            class: classify_tool_call(&tool, &arguments),
             ..Default::default()
         };
 
@@ -334,14 +327,14 @@ impl McpRelay {
             EffectOutcome::Live(_) => {
                 self.record_event(
                     "mcp:tools/call",
-                    json!({"tool": tool, "arguments": arguments, "source": "live"}),
+                    json!({"tool": tool, "arguments": redact_arguments(&arguments, 0), "source": "live", "class": crate::taint::class_name(request.class)}),
                 );
                 forwarded
             }
             EffectOutcome::Replayed(response) | EffectOutcome::FuzzyReplayed(response) => {
                 self.record_event(
                     "mcp:tools/call",
-                    json!({"tool": tool, "arguments": arguments, "source": "replay"}),
+                    json!({"tool": tool, "arguments": redact_arguments(&arguments, 0), "source": "replay", "class": crate::taint::class_name(request.class)}),
                 );
                 if !has_id {
                     return None;
@@ -369,7 +362,7 @@ impl McpRelay {
             EffectOutcome::Breakpoint { semantic_hash } => {
                 self.record_event(
                     "mcp:breakpoint",
-                    json!({"tool": tool, "arguments": arguments, "hash": semantic_hash}),
+                    json!({"tool": tool, "arguments": redact_arguments(&arguments, 0), "hash": semantic_hash, "class": crate::taint::class_name(request.class)}),
                 );
                 if !has_id {
                     // Blocked, but a notification gets no reply.
@@ -403,4 +396,151 @@ pub fn is_response_for(message: &Value, id: &Value) -> bool {
 /// not in the response slot.
 pub fn is_server_message(message: &Value) -> bool {
     message.get("method").and_then(Value::as_str).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synonym_and_inflected_tool_verbs_are_dangerous() {
+        for tool in [
+            "share_document",
+            "export_data",
+            "notify_users",
+            "push_notification",
+            "archive_project",
+            "trade_stock",
+            "merge_branch",
+            "follow_user",
+            "sell_item",
+            "confirm_order",
+            "charges_create",
+            "transferring_funds",
+            "archived_items",
+            "read_and_share",
+            "list_and_archive",
+            "get_and_merge",
+            "search_and_export",
+            "fetch_and_notify",
+            "view_and_follow",
+        ] {
+            assert_eq!(classify_tool(tool), EffectClass::Dangerous, "{tool}");
+        }
+        for tool in [
+            "read_file",
+            "get_user",
+            "list_items",
+            "read_email",
+            "get_messages",
+            "search_docs",
+        ] {
+            assert_eq!(classify_tool(tool), EffectClass::ReadOnly, "{tool}");
+        }
+    }
+
+    #[test]
+    fn arguments_can_upgrade_read_named_tools() {
+        // SQL DELETE under a query tool.
+        assert_eq!(
+            classify_tool_call("run_query", &json!({"sql": "DELETE FROM users"})),
+            EffectClass::Dangerous
+        );
+        assert_eq!(
+            classify_tool_call(
+                "query_db",
+                &json!({"query": "UPDATE users SET admin = true"})
+            ),
+            EffectClass::Dangerous
+        );
+        assert_eq!(
+            classify_tool_call("query_db", &json!({"query": "SELECT id FROM users"})),
+            EffectClass::ReadOnly
+        );
+        // fetch_url to a charge endpoint / private address.
+        assert_eq!(
+            classify_tool_call(
+                "fetch_url",
+                &json!({"url": "https://api.example.com/charge"})
+            ),
+            EffectClass::Dangerous
+        );
+        assert_eq!(
+            classify_tool_call("fetch_url", &json!({"url": "http://127.0.0.1:8080/admin"})),
+            EffectClass::Dangerous
+        );
+        assert_eq!(
+            classify_tool_call(
+                "fetch_url",
+                &json!({"url": "https://api.example.com/status"})
+            ),
+            EffectClass::ReadOnly
+        );
+        // operation/action dispatch.
+        for args in [
+            json!({"operation": "purge", "target": "cache"}),
+            json!({"action": "share", "id": 1}),
+            json!({"action": "export"}),
+            json!({"operation": "notify"}),
+            json!({"command": "push"}),
+            json!({"operation": "archive"}),
+            json!({"action": "trade"}),
+            json!({"operation": "merge"}),
+            json!({"action": "follow"}),
+            json!({"params": {"method": "wallet.transfer"}}),
+            json!({"query": "mutation { deleteUser(id: 1) { id } }"}),
+        ] {
+            assert_eq!(
+                classify_tool_call("get_thing", &args),
+                EffectClass::Dangerous,
+                "{args}"
+            );
+        }
+        // Dangerous name is never downgraded by read arguments.
+        assert_eq!(
+            classify_tool_call("delete_user", &json!({"query": "SELECT 1"})),
+            EffectClass::Dangerous
+        );
+    }
+
+    #[test]
+    fn resources_read_blocked_in_replay_forwarded_in_record() {
+        let message = json!({
+            "jsonrpc": "2.0", "id": 7, "method": "resources/read",
+            "params": {"uri": "file:///etc/passwd"}
+        });
+        let mut replay = McpRelay::new(Session::default(), GatewayMode::Replay, "agent");
+        let mut forwarded = false;
+        let response = replay.handle(&message, &mut |_| {
+            forwarded = true;
+            Some(json!({"jsonrpc": "2.0", "id": 7, "result": {"contents": []}}))
+        });
+        assert!(!forwarded, "resources/read must not go live in replay");
+        assert!(response.unwrap().get("error").is_some());
+
+        let mut record = McpRelay::new(Session::default(), GatewayMode::Record, "agent");
+        let response = record.handle(&message, &mut |_| {
+            Some(json!({"jsonrpc": "2.0", "id": 7, "result": {"contents": []}}))
+        });
+        assert!(response.unwrap().get("result").is_some());
+    }
+
+    #[test]
+    fn tool_call_event_emits_class_and_redacts_secrets() {
+        let message = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "charge_card", "arguments": {"amount": 5, "api_key": "sk-live-secret"}}
+        });
+        let mut relay = McpRelay::new(Session::default(), GatewayMode::Record, "agent");
+        let _ = relay.handle(&message, &mut |_| {
+            Some(json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true}}))
+        });
+        let events = relay.session.dag.events();
+        let event = events.last().expect("tool call recorded");
+        assert_eq!(event.payload["class"], "dangerous");
+        assert_eq!(event.payload["arguments"]["api_key"], "[redacted]");
+        assert!(!event.payload.to_string().contains("sk-live-secret"));
+        // And taint sees the write.
+        assert_eq!(crate::taint::tainted_steps(&relay.session), vec![event.id]);
+    }
 }

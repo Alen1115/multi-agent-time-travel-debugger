@@ -80,6 +80,10 @@ pub fn generate_variants_pluggable(
     seed: u64,
     config: &OptimizerConfig,
 ) -> (Vec<Variant>, String) {
+    // One cap for every path: fixed strategies, optimizer
+    // command stdin, and the LLM request body.
+    let capped = crate::dream::cap_base_prompt(base_prompt);
+    let base_prompt = capped.as_str();
     if count == 0 {
         return (Vec::new(), "no variants requested".to_string());
     }
@@ -191,6 +195,9 @@ pub fn parse_variant_list(text: &str) -> Result<Vec<(String, String)>, String> {
     };
     let mut out = Vec::new();
     for item in items {
+        if out.len() >= 10_000 {
+            break;
+        }
         match item {
             serde_json::Value::String(prompt) => {
                 out.push((prompt, "meta-optimizer variant".to_string()))
@@ -232,23 +239,63 @@ fn run_optimizer_command(
         .spawn()
         .map_err(|e| format!("cannot start optimizer command: {e}"))?;
     let request = serde_json::json!({
-        "base_prompt": base_prompt,
+        "base_prompt": crate::dream::cap_base_prompt(base_prompt),
         "count": count,
         "seed": seed,
     })
     .to_string();
+    // All three pipes move concurrently. Writing stdin on this
+    // thread deadlocks against a child that fills its stdout or
+    // stderr pipe before reading stdin; leaving stderr undrained
+    // deadlocks against any chatty child. Readers keep draining
+    // past their caps (discarding) so an over-cap child finishes
+    // and is reported, instead of blocking until the timeout.
+    // Completion is reported over channels, not join(): a
+    // grandchild inheriting a pipe would keep join() blocked
+    // long after the child itself exited or was killed.
+    let (stdin_tx, stdin_done) = std::sync::mpsc::channel::<()>();
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(request.as_bytes());
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(request.as_bytes());
+            // Dropping stdin signals EOF to the child.
+            let _ = stdin_tx.send(());
+        });
     }
-    let mut stdout_pipe = child.stdout.take().ok_or("no stdout pipe")?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe
-            .by_ref()
-            .take(MAX_OPTIMIZER_OUTPUT + 1)
-            .read_to_end(&mut buf);
-        buf
-    });
+    let (stdout_tx, stdout_done) = std::sync::mpsc::channel::<Vec<u8>>();
+    if let Some(mut pipe) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if (kept.len() as u64) <= MAX_OPTIMIZER_OUTPUT {
+                            let room = (MAX_OPTIMIZER_OUTPUT + 1).saturating_sub(kept.len() as u64);
+                            kept.extend_from_slice(&chunk[..n.min(room as usize)]);
+                        }
+                    }
+                }
+            }
+            let _ = stdout_tx.send(kept);
+        });
+    }
+    let (stderr_tx, stderr_done) = std::sync::mpsc::channel::<()>();
+    if let Some(mut pipe) = child.stderr.take() {
+        std::thread::spawn(move || {
+            // Drain and discard; stderr is diagnostics, never
+            // parsed, and never echoed (it may contain the
+            // prompt or a key the child printed).
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = stderr_tx.send(());
+        });
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
     let status = loop {
         match child.try_wait() {
@@ -257,7 +304,10 @@ fn run_optimizer_command(
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader.join();
+                    let grace = Duration::from_secs(2);
+                    let _ = stdin_done.recv_timeout(grace);
+                    let _ = stdout_done.recv_timeout(grace);
+                    let _ = stderr_done.recv_timeout(grace);
                     return Err(format!("optimizer command timed out after {timeout_secs}s"));
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -265,7 +315,12 @@ fn run_optimizer_command(
             Err(e) => return Err(format!("optimizer command failed: {e}")),
         }
     };
-    let output = reader.join().unwrap_or_default();
+    let grace = Duration::from_secs(2);
+    let _ = stdin_done.recv_timeout(grace);
+    let output = stdout_done
+        .recv_timeout(grace)
+        .map_err(|_| "optimizer command exited but its output pipe stayed open".to_string())?;
+    let _ = stderr_done.recv_timeout(grace);
     if output.len() as u64 > MAX_OPTIMIZER_OUTPUT {
         return Err("optimizer output too large".to_string());
     }
@@ -292,6 +347,12 @@ pub struct Endpoint {
 }
 
 pub fn parse_endpoint(url: &str) -> Result<Endpoint, String> {
+    // The path and host go into a hand-written HTTP request
+    // line/Host header: whitespace or control characters there
+    // would be request smuggling, so reject them up front.
+    if url.len() > 8192 || url.chars().any(|c| c.is_control() || c == ' ') {
+        return Err("optimizer URL too long or contains whitespace/control characters".into());
+    }
     let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
         (true, rest)
     } else if let Some(rest) = url.strip_prefix("http://") {
@@ -309,8 +370,13 @@ pub fn parse_endpoint(url: &str) -> Result<Endpoint, String> {
         return Err("optimizer URL must not contain userinfo; use MATD_OPTIMIZER_API_KEY".into());
     }
     let (host, port) = parse_host_port(authority, if tls { 443 } else { 80 })?;
-    if host.is_empty() {
-        return Err("optimizer URL has no host".into());
+    if host.is_empty()
+        || host.len() > 512
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        return Err("optimizer URL has an invalid host".into());
     }
     if !tls && !is_loopback_host(&host) {
         return Err(
@@ -560,5 +626,67 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
             return Err("optimizer response too large".into());
         }
         rest = rest.get(size + 2..).unwrap_or(&[]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn python() -> Option<String> {
+        ["python3", "python"]
+            .iter()
+            .find(|name| {
+                std::process::Command::new(name)
+                    .arg("--version")
+                    .output()
+                    .map(|out| out.status.success())
+                    .unwrap_or(false)
+            })
+            .map(|name| name.to_string())
+    }
+
+    #[test]
+    fn optimizer_command_stderr_flood_does_not_deadlock() {
+        let Some(python) = python() else { return };
+        // Child writes 2 MiB to stderr before reading stdin,
+        // while the request (capped 64 KiB base prompt) exceeds
+        // the stdin pipe buffer: synchronous stdin writing or an
+        // undrained stderr pipe deadlocks until the timeout.
+        let script = "import sys, json\n\
+                      sys.stderr.write('x' * 2_000_000); sys.stderr.flush()\n\
+                      req = json.load(sys.stdin)\n\
+                      print(json.dumps(['variant for ' + req['base_prompt'][:4]]))\n";
+        let config = OptimizerConfig {
+            command: Some(vec![python, "-c".to_string(), script.to_string()]),
+            timeout_secs: 10,
+            ..Default::default()
+        };
+        let (variants, note) = generate_variants_pluggable(&"base".repeat(100_000), 1, 42, &config);
+        assert_eq!(variants.len(), 1);
+        assert!(variants[0].prompt.starts_with("variant for base"), "{note}");
+        assert!(note.contains("1/1"), "{note}");
+    }
+
+    #[test]
+    fn optimizer_command_stdout_flood_is_reported_not_hung() {
+        let Some(python) = python() else { return };
+        let script = "import sys; sys.stdin.read(); sys.stdout.write('x' * 8_000_000)";
+        let config = OptimizerConfig {
+            command: Some(vec![python, "-c".to_string(), script.to_string()]),
+            timeout_secs: 10,
+            ..Default::default()
+        };
+        let (variants, note) = generate_variants_pluggable("base", 2, 42, &config);
+        assert_eq!(variants.len(), 2, "fallback fills in");
+        assert!(note.contains("too large"), "{note}");
+    }
+
+    #[test]
+    fn endpoint_rejects_smuggling_characters() {
+        assert!(parse_endpoint("https://example.com/v1\r\nX: y").is_err());
+        assert!(parse_endpoint("https://example.com/a b").is_err());
+        assert!(parse_endpoint("https://exa mple.com/").is_err());
+        assert!(parse_endpoint("http://127.0.0.1:11434/v1/chat").is_ok());
     }
 }

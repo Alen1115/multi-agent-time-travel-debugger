@@ -121,6 +121,83 @@ fn flag_mode(args: &[String], i: usize, usage: &str) -> GatewayMode {
     }
 }
 
+/// Claim the single allowed `--mode` occurrence. A second
+/// `--mode` must be a usage error, never last-wins:
+/// `--mode replay ... --mode record` quietly turning a replay
+/// into a live recording is exactly the accident flag_mode
+/// exists to prevent. Returns false on a duplicate.
+fn take_mode(seen: &mut bool) -> bool {
+    if *seen {
+        false
+    } else {
+        *seen = true;
+        true
+    }
+}
+
+/// One db-sandbox meta-command, parsed strictly: `.rewind`
+/// needs exactly one numeric step, the no-argument commands
+/// reject trailing garbage (`.commit junk` must not commit),
+/// and anything else is an error the caller prints instead of
+/// guessing (garbage used to rewind to step 0 silently).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetaCommand {
+    Quit,
+    Recorded,
+    Commit,
+    Discard,
+    Rewind(usize),
+}
+
+fn parse_meta_command(meta: &str) -> Result<MetaCommand, String> {
+    let mut parts = meta.split_whitespace();
+    let command = match parts.next() {
+        Some("quit") => MetaCommand::Quit,
+        Some("recorded") => MetaCommand::Recorded,
+        Some("commit") => MetaCommand::Commit,
+        Some("discard") => MetaCommand::Discard,
+        Some("rewind") => {
+            let step = parts
+                .next()
+                .ok_or_else(|| ".rewind needs a step: .rewind <step>".to_string())?
+                .parse::<usize>()
+                .map_err(|_| ".rewind step must be a non-negative number".to_string())?;
+            MetaCommand::Rewind(step)
+        }
+        _ => {
+            return Err(
+                "unknown meta-command; .rewind <step>/.recorded/.commit/.discard/.quit".to_string(),
+            )
+        }
+    };
+    if parts.next().is_some() {
+        return Err(format!(
+            "unexpected extra argument; usage: .{}",
+            match command {
+                MetaCommand::Rewind(_) => "rewind <step>",
+                MetaCommand::Quit => "quit",
+                MetaCommand::Recorded => "recorded",
+                MetaCommand::Commit => "commit",
+                MetaCommand::Discard => "discard",
+            }
+        ));
+    }
+    Ok(command)
+}
+
+/// Validate a `.rewind` step against what is actually
+/// recorded: rewinding past the end used to print success
+/// while doing nothing.
+fn check_rewind_step(step: usize, recorded: usize) -> Result<usize, String> {
+    if step > recorded {
+        Err(format!(
+            ".rewind {step} is past the end ({recorded} recorded)"
+        ))
+    } else {
+        Ok(step)
+    }
+}
+
 /// Strip terminal control/format characters from untrusted
 /// capsule fields before printing them (escape-sequence
 /// injection via a shared/crafted capsule).
@@ -471,7 +548,10 @@ fn execute_wrapped(
         .map_err(|e| format!("failed to run {:?}: {e}", command[0]))?;
     // Drain captured output on threads so a chatty agent
     // cannot deadlock on a full pipe; keep only the tail.
+    // Channel, not join(): a grandchild inheriting the pipe
+    // must not hang scoring after the child itself exited.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             let mut tail: Vec<u8> = Vec::new();
             if let Some(mut pipe) = pipe {
@@ -489,8 +569,9 @@ fn execute_wrapped(
                     }
                 }
             }
-            String::from_utf8_lossy(&tail).into_owned()
-        })
+            let _ = tx.send(String::from_utf8_lossy(&tail).into_owned());
+        });
+        rx
     };
     let stdout_thread = drain(
         child
@@ -525,8 +606,9 @@ fn execute_wrapped(
     // Let in-flight proxy responses land before scoring.
     std::thread::sleep(std::time::Duration::from_millis(300));
     let _ = shutdown_tx.send(());
-    let stdout_tail = stdout_thread.join().unwrap_or_default();
-    let _ = stderr_thread.join();
+    let grace = std::time::Duration::from_secs(2);
+    let stdout_tail = stdout_thread.recv_timeout(grace).unwrap_or_default();
+    let _ = stderr_thread.recv_timeout(grace);
     #[cfg(unix)]
     let signal = {
         use std::os::unix::process::ExitStatusExt;
@@ -556,37 +638,163 @@ fn frozen_for(session: &Session, seed: u64) -> matd::vclock::FrozenEnvironment {
 /// Optional agent result file (MATD_RESULT_FILE): JSON object
 /// {agent, kind, payload} or {tokens, cost_usd, ...}. Lets a
 /// live run report its outcome/cost for pin scoring even when
-/// it made no intercepted HTTP calls. Capped, never trusted
-/// beyond being one more event on the branch.
+/// it made no intercepted HTTP calls.
+///
+/// Trust boundary: the file is written by the agent under
+/// test, so it is self-reported, never verified. It therefore
+/// cannot impersonate another agent or event kind — the event
+/// is always agent `agent`, kind `matd:result`, with the
+/// claimed identity preserved inside the payload and a
+/// `matd_self_reported` marker scoring and the PR draft use.
+/// It can satisfy only pins that explicitly target
+/// `matd:result`. Token/cost numbers are clamped.
 fn result_event(path: &std::path::Path) -> Option<matd::dag::Event> {
+    // Refuse symlinks/non-files: the child was handed a private
+    // regular file; a swapped-in link must not make MATD read
+    // some other file as the result.
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
     let mut text = String::new();
     std::fs::File::open(path)
         .ok()?
         .take(1_000_001)
         .read_to_string(&mut text)
         .ok()?;
-    if text.len() > 1_000_000 {
+    if text.len() > 1_000_000 || text.trim().is_empty() {
         return None;
     }
     let value: Value = serde_json::from_str(&text).ok()?;
-    let agent = value
-        .get("agent")
-        .and_then(Value::as_str)
-        .unwrap_or("agent")
-        .to_string();
-    let kind = value
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("matd:result")
-        .to_string();
-    let payload = value.get("payload").cloned().unwrap_or(value);
+    let claimed_agent = matd::util::clean_label(
+        value
+            .get("agent")
+            .and_then(Value::as_str)
+            .unwrap_or("agent"),
+        "agent",
+    );
+    let claimed_kind = matd::util::clean_label(
+        value
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("matd:result"),
+        "matd:result",
+    );
+    let payload = value
+        .get("payload")
+        .cloned()
+        .unwrap_or_else(|| value.clone());
+    let mut payload = match payload {
+        Value::Object(map) => Value::Object(map),
+        other => json!({"value": other}),
+    };
+    clamp_result_numbers(&mut payload);
+    if let Value::Object(map) = &mut payload {
+        map.insert("matd_self_reported".to_string(), json!(true));
+        map.insert("matd_claimed_agent".to_string(), json!(claimed_agent));
+        map.insert("matd_claimed_kind".to_string(), json!(claimed_kind));
+    }
     let mut dag = matd::dag::Dag::new();
-    dag.record(&agent, &kind, &[], payload);
+    dag.record("agent", "matd:result", &[], payload);
     dag.events().first().cloned()
 }
 
-fn temp_run_file(tag: &str, index: usize) -> PathBuf {
-    std::env::temp_dir().join(format!("matd-{tag}-{}-{index}.tmp", std::process::id()))
+/// Clamp self-reported token/cost/duration numbers (top level
+/// and nested `usage`) to sane ceilings; negative or
+/// non-finite values are removed rather than scored.
+fn clamp_result_numbers(payload: &mut Value) {
+    const TOKEN_KEYS: &[&str] = &[
+        "tokens",
+        "total_tokens",
+        "input_tokens",
+        "output_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+    ];
+    fn clamp_scope(scope: &mut serde_json::Map<String, Value>) {
+        for key in TOKEN_KEYS {
+            if let Some(value) = scope.get_mut(*key) {
+                let parsed = value
+                    .as_f64()
+                    .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+                match parsed {
+                    Some(n) if n.is_finite() && n >= 0.0 => {
+                        *value = json!((n as u64).min(10_000_000));
+                    }
+                    _ => {
+                        scope.remove(*key);
+                    }
+                }
+            }
+        }
+        for (key, cap) in [("cost_usd", 10_000.0), ("cost", 10_000.0)] {
+            if let Some(value) = scope.get_mut(key) {
+                let parsed = value
+                    .as_f64()
+                    .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+                match parsed {
+                    Some(n) if n.is_finite() && n >= 0.0 => {
+                        *value = json!(n.min(cap));
+                    }
+                    _ => {
+                        scope.remove(key);
+                    }
+                }
+            }
+        }
+    }
+    if let Value::Object(map) = payload {
+        clamp_scope(map);
+        if let Some(Value::Object(usage)) = map.get_mut("usage") {
+            clamp_scope(usage);
+        }
+    }
+}
+
+/// Create a private temp file for one dream/chaos run and
+/// return its path. The name carries a random token and the
+/// file is created with `create_new` (0600 on Unix): a
+/// predictable name in a shared temp dir would let another
+/// local user pre-plant a symlink and have the prompt write
+/// (or the agent's result write) land in an arbitrary file,
+/// or read the prompt/result.
+fn create_temp_run_file(
+    tag: &str,
+    index: usize,
+    contents: Option<&str>,
+) -> Result<PathBuf, String> {
+    for _ in 0..16 {
+        let token = matd::token::generate_token();
+        let path = std::env::temp_dir().join(format!(
+            "matd-{tag}-{}-{index}-{}.tmp",
+            std::process::id(),
+            &token[..16.min(token.len())]
+        ));
+        match create_private_file(&path, contents) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create temp file {}: {e}", path.display())),
+        }
+    }
+    Err("cannot create a unique temp file".to_string())
+}
+
+/// Create `path` exclusively (never following a symlink, never
+/// truncating an existing file), 0600 on Unix, with optional
+/// initial contents.
+fn create_private_file(path: &std::path::Path, contents: Option<&str>) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    if let Some(contents) = contents {
+        file.write_all(contents.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// `matd chaos <capsule> [--at <step>] [--branches 20]
@@ -679,8 +887,14 @@ fn run_chaos(args: &[String]) {
     let baseline = session.dag.events().len();
     let mut outcomes = Vec::new();
     for branch in &plan {
-        let result_file = temp_run_file("chaos-result", branch.index);
-        let _ = std::fs::remove_file(&result_file);
+        let result_file = match create_temp_run_file("chaos-result", branch.index, None) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("branch {}: {e}", branch.index);
+                outcomes.push((branch.clone(), matd::chaos::BranchOutcome::Crashed));
+                continue;
+            }
+        };
         let extra_env = vec![
             ("MATD_CHAOS".to_string(), "1".to_string()),
             (
@@ -1176,6 +1390,13 @@ fn run_dream(args: &[String]) {
         .get(at)
         .map(|event| event.payload.to_string())
         .unwrap_or_default();
+    if base_prompt.len() > matd::dream::MAX_BASE_PROMPT_BYTES {
+        eprintln!(
+            "note: recorded base prompt is {} bytes; variants use the first {} bytes",
+            base_prompt.len(),
+            matd::dream::MAX_BASE_PROMPT_BYTES
+        );
+    }
     let (generated, generation_note) =
         matd::optimizer::generate_variants_pluggable(&base_prompt, variants, 42, &optimizer);
     println!("{}", sanitize_terminal(&generation_note));
@@ -1202,14 +1423,24 @@ fn run_dream(args: &[String]) {
     let baseline = session.dag.events().len();
     let mut results = Vec::new();
     for variant in generated {
-        let prompt_file = temp_run_file("dream-prompt", variant.index);
-        let result_file = temp_run_file("dream-result", variant.index);
-        let _ = std::fs::remove_file(&result_file);
-        if let Err(e) = std::fs::write(&prompt_file, &variant.prompt) {
-            eprintln!("variant {}: cannot write prompt file: {e}", variant.index);
-            results.push(matd::dream::evaluate_live(variant, &[], &pins, None, false));
-            continue;
-        }
+        let prompt_file =
+            match create_temp_run_file("dream-prompt", variant.index, Some(&variant.prompt)) {
+                Ok(path) => path,
+                Err(e) => {
+                    eprintln!("variant {}: {e}", variant.index);
+                    results.push(matd::dream::evaluate_live(variant, &[], &pins, None, false));
+                    continue;
+                }
+            };
+        let result_file = match create_temp_run_file("dream-result", variant.index, None) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("variant {}: {e}", variant.index);
+                let _ = std::fs::remove_file(&prompt_file);
+                results.push(matd::dream::evaluate_live(variant, &[], &pins, None, false));
+                continue;
+            }
+        };
         let mut extra_env = vec![
             ("MATD_DREAM".to_string(), "1".to_string()),
             ("MATD_VARIANT_INDEX".to_string(), variant.index.to_string()),
@@ -1274,7 +1505,7 @@ fn run_dream(args: &[String]) {
             }
         };
         println!(
-            "  variant {:<3} pins {}/{} tokens {} exit {} {}",
+            "  variant {:<3} pins {}/{} tokens {} exit {} {}{}",
             result.variant.index,
             result.pins_passed,
             result.pins_total,
@@ -1283,7 +1514,14 @@ fn run_dream(args: &[String]) {
                 .exit_code
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "killed".into()),
-            if result.timed_out { "(timeout)" } else { "" }
+            if result.timed_out { "(timeout)" } else { "" },
+            if result.self_reported_decisive {
+                " (pins pass only via self-reported result)"
+            } else if result.self_reported {
+                " (includes self-reported result)"
+            } else {
+                ""
+            }
         );
         let _ = std::fs::remove_file(&prompt_file);
         let _ = std::fs::remove_file(&result_file);
@@ -1608,37 +1846,40 @@ fn run_sqlite_sandbox(path: &str) {
         "MATD db-sandbox {path}: writes are uncommitted. .rewind <step> / .recorded / .commit / .discard / .quit"
     );
     let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    let mut stdin = stdin.lock();
+    // Capped line read: one endless stdin line must not grow
+    // memory without bound (statements are capped at 1 MiB in
+    // the sandbox classifier anyway).
+    while let Some(line) = read_line_capped(&mut stdin, 4 * 1024 * 1024) {
         let line = line.trim().to_string();
         if line.is_empty() {
             continue;
         }
         if let Some(meta) = line.strip_prefix('.') {
-            let mut parts = meta.split_whitespace();
-            match parts.next() {
-                Some("quit") => break,
-                Some("recorded") => {
+            match parse_meta_command(meta) {
+                Ok(MetaCommand::Quit) => break,
+                Ok(MetaCommand::Recorded) => {
                     for (index, statement) in sandbox.recorded().iter().enumerate() {
                         println!("{index}: {}", sanitize_terminal(statement));
                     }
                 }
-                Some("rewind") => {
-                    let step: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                    match sandbox.rewind_to(step) {
-                        Ok(()) => println!("rewound to {step} recorded writes"),
-                        Err(e) => eprintln!("rewind failed: {e}"),
+                Ok(MetaCommand::Rewind(step)) => {
+                    match check_rewind_step(step, sandbox.recorded().len())
+                        .and_then(|step| sandbox.rewind_to(step).map(|()| step))
+                    {
+                        Ok(step) => println!("rewound to {step} recorded writes"),
+                        Err(e) => eprintln!("error: {e}"),
                     }
                 }
-                Some("commit") => match sandbox.commit() {
+                Ok(MetaCommand::Commit) => match sandbox.commit() {
                     Ok(()) => println!("committed (writes are permanent; fresh sandbox open)"),
                     Err(e) => eprintln!("commit failed: {e}"),
                 },
-                Some("discard") => match sandbox.discard() {
+                Ok(MetaCommand::Discard) => match sandbox.discard() {
                     Ok(()) => println!("discarded (database untouched; fresh sandbox open)"),
                     Err(e) => eprintln!("discard failed: {e}"),
                 },
-                _ => eprintln!("unknown meta-command; .rewind/.recorded/.commit/.discard/.quit"),
+                Err(e) => eprintln!("error: {e}"),
             }
             continue;
         }
@@ -1661,7 +1902,7 @@ fn run_sqlite_sandbox(path: &str) {
                 Ok(Some(changed)) => println!("ok ({changed} rows changed, uncommitted)"),
                 Ok(None) => {
                     eprintln!(
-                        "blocked: transaction control / multi-statement never reaches the database"
+                        "blocked: that statement never reaches the database (transaction control, multi-statement, or an effect that escapes the sandbox)"
                     )
                 }
                 Err(e) => eprintln!("error: {e}"),
@@ -1685,37 +1926,40 @@ fn run_pg_sandbox(url: &str) {
         config.user, config.host, config.database
     );
     let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    let mut stdin = stdin.lock();
+    // Capped line read: one endless stdin line must not grow
+    // memory without bound (statements are capped at 1 MiB in
+    // the sandbox classifier anyway).
+    while let Some(line) = read_line_capped(&mut stdin, 4 * 1024 * 1024) {
         let line = line.trim().to_string();
         if line.is_empty() {
             continue;
         }
         if let Some(meta) = line.strip_prefix('.') {
-            let mut parts = meta.split_whitespace();
-            match parts.next() {
-                Some("quit") => break,
-                Some("recorded") => {
+            match parse_meta_command(meta) {
+                Ok(MetaCommand::Quit) => break,
+                Ok(MetaCommand::Recorded) => {
                     for (index, statement) in sandbox.recorded().iter().enumerate() {
                         println!("{index}: {}", sanitize_terminal(statement));
                     }
                 }
-                Some("rewind") => {
-                    let step: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                    match sandbox.rewind_to(step) {
-                        Ok(()) => println!("rewound to {step} recorded writes"),
-                        Err(e) => eprintln!("rewind failed: {e}"),
+                Ok(MetaCommand::Rewind(step)) => {
+                    match check_rewind_step(step, sandbox.recorded().len())
+                        .and_then(|step| sandbox.rewind_to(step).map(|()| step))
+                    {
+                        Ok(step) => println!("rewound to {step} recorded writes"),
+                        Err(e) => eprintln!("error: {e}"),
                     }
                 }
-                Some("commit") => match sandbox.commit() {
+                Ok(MetaCommand::Commit) => match sandbox.commit() {
                     Ok(()) => println!("committed (writes are permanent; fresh sandbox open)"),
                     Err(e) => eprintln!("commit failed: {e}"),
                 },
-                Some("discard") => match sandbox.discard() {
+                Ok(MetaCommand::Discard) => match sandbox.discard() {
                     Ok(()) => println!("discarded (database untouched; fresh sandbox open)"),
                     Err(e) => eprintln!("discard failed: {e}"),
                 },
-                _ => eprintln!("unknown meta-command; .rewind/.recorded/.commit/.discard/.quit"),
+                Err(e) => eprintln!("error: {e}"),
             }
             continue;
         }
@@ -1746,7 +1990,7 @@ fn run_pg_sandbox(url: &str) {
                 Ok(Some(changed)) => println!("ok ({changed} rows changed, uncommitted)"),
                 Ok(None) => {
                     eprintln!(
-                        "blocked: transaction control / multi-statement never reaches the database"
+                        "blocked: that statement never reaches the database (transaction control, multi-statement, or an effect that escapes the sandbox)"
                     )
                 }
                 Err(e) => {
@@ -1776,29 +2020,32 @@ fn run_redis_sandbox(url: &str) {
         config.host, config.port, config.database
     );
     let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    let mut stdin = stdin.lock();
+    // Capped line read: one endless stdin line must not grow
+    // memory without bound (statements are capped at 1 MiB in
+    // the sandbox classifier anyway).
+    while let Some(line) = read_line_capped(&mut stdin, 4 * 1024 * 1024) {
         let line = line.trim().to_string();
         if line.is_empty() {
             continue;
         }
         if let Some(meta) = line.strip_prefix('.') {
-            let mut parts = meta.split_whitespace();
-            match parts.next() {
-                Some("quit") => break,
-                Some("recorded") => {
+            match parse_meta_command(meta) {
+                Ok(MetaCommand::Quit) => break,
+                Ok(MetaCommand::Recorded) => {
                     for (index, command) in sandbox.recorded().iter().enumerate() {
                         println!("{index}: {}", sanitize_terminal(&command.join(" ")));
                     }
                 }
-                Some("rewind") => {
-                    let step: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                    match sandbox.rewind_to(step) {
-                        Ok(()) => println!("rewound to {step} recorded commands (re-queued)"),
-                        Err(e) => eprintln!("rewind failed: {e}"),
+                Ok(MetaCommand::Rewind(step)) => {
+                    match check_rewind_step(step, sandbox.recorded().len())
+                        .and_then(|step| sandbox.rewind_to(step).map(|()| step))
+                    {
+                        Ok(step) => println!("rewound to {step} recorded commands (re-queued)"),
+                        Err(e) => eprintln!("error: {e}"),
                     }
                 }
-                Some("commit") => match sandbox.commit() {
+                Ok(MetaCommand::Commit) => match sandbox.commit() {
                     Ok(replies) => {
                         for reply in replies {
                             println!("{}", sanitize_terminal(&reply.render()));
@@ -1807,11 +2054,11 @@ fn run_redis_sandbox(url: &str) {
                     }
                     Err(e) => eprintln!("commit failed: {e}"),
                 },
-                Some("discard") => match sandbox.discard() {
+                Ok(MetaCommand::Discard) => match sandbox.discard() {
                     Ok(()) => println!("discarded (nothing executed; fresh MULTI open)"),
                     Err(e) => eprintln!("discard failed: {e}"),
                 },
-                _ => eprintln!("unknown meta-command; .rewind/.recorded/.commit/.discard/.quit"),
+                Err(e) => eprintln!("error: {e}"),
             }
             continue;
         }
@@ -2025,6 +2272,7 @@ fn print_help() {
 /// tools/call from tape without executing the real tools.
 fn run_mcp_relay(args: &[String]) {
     let mut mode = GatewayMode::Record;
+    let mut mode_seen = false;
     let mut capsule: Option<PathBuf> = None;
     let mut agent = "agent".to_string();
     let mut workspace: Option<PathBuf> = None;
@@ -2033,6 +2281,9 @@ fn run_mcp_relay(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--mode" => {
+                if !take_mode(&mut mode_seen) {
+                    usage_exit("matd mcp-relay --mode record|replay --capsule <path> [--agent <name>] [--workspace <dir>] -- <server command...>");
+                }
                 mode = flag_mode(args, i, "matd mcp-relay --mode record|replay --capsule <path> [--agent <name>] [--workspace <dir>] -- <server command...>");
                 i += 2;
             }
@@ -2194,6 +2445,7 @@ fn run_mcp_relay(args: &[String]) {
 
 fn run_proxy_cli(args: &[String]) {
     let mut mode = GatewayMode::Record;
+    let mut mode_seen = false;
     let mut capsule: Option<PathBuf> = None;
     let mut port: u16 = 8080;
     let mut agent = "agent".to_string();
@@ -2202,6 +2454,9 @@ fn run_proxy_cli(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--mode" => {
+                if !take_mode(&mut mode_seen) {
+                    usage_exit("matd proxy --mode record|replay --capsule <file> --port <n> [--agent <name>] [--shield]");
+                }
                 mode = flag_mode(args, i, "matd proxy --mode record|replay --capsule <file> --port <n> [--agent <name>] [--shield]");
                 i += 2;
             }
@@ -2627,4 +2882,91 @@ fn run_demo() {
     println!("  matd demo-capsule demo.matd");
     println!("  matd ui --capsule demo.matd");
     println!("No API key needed; everything above ran on recorded data.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewind_garbage_is_an_error_not_step_zero() {
+        assert_eq!(parse_meta_command("rewind 2"), Ok(MetaCommand::Rewind(2)));
+        assert_eq!(parse_meta_command("rewind 0"), Ok(MetaCommand::Rewind(0)));
+        for meta in [
+            "rewind",
+            "rewind abc",
+            "rewind -1",
+            "rewind 1.5",
+            "rewind 1 2",
+            "commit junk",
+            "discard now",
+            "quit please",
+            "recorded x",
+            "bogus",
+            "",
+        ] {
+            assert!(parse_meta_command(meta).is_err(), "{meta:?}");
+        }
+        assert_eq!(check_rewind_step(2, 3), Ok(2));
+        assert!(check_rewind_step(4, 3).is_err());
+    }
+
+    #[test]
+    fn duplicate_mode_is_rejected() {
+        let mut seen = false;
+        assert!(take_mode(&mut seen));
+        assert!(!take_mode(&mut seen));
+        assert!(!take_mode(&mut seen));
+    }
+
+    #[test]
+    fn temp_run_files_are_private_and_unique() {
+        let first = create_temp_run_file("test-prompt", 0, Some("secret prompt")).unwrap();
+        let second = create_temp_run_file("test-prompt", 0, Some("secret prompt")).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "secret prompt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&first).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // create_new refuses to follow/truncate an existing path,
+        // symlink included.
+        assert!(create_private_file(&first, Some("overwrite")).is_err());
+        #[cfg(unix)]
+        {
+            let link = first.with_extension("link");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&first, &link).unwrap();
+            assert!(create_private_file(&link, Some("overwrite")).is_err());
+            assert_eq!(std::fs::read_to_string(&first).unwrap(), "secret prompt");
+            let _ = std::fs::remove_file(&link);
+        }
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+    }
+
+    #[test]
+    fn result_file_cannot_impersonate_or_inflate() {
+        let path = create_temp_run_file("test-result", 0, None).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"agent":"ceo","kind":"message:send","payload":{"ok":true,"tokens":99999999999,"cost_usd":1e9}}"#,
+        )
+        .unwrap();
+        let event = result_event(&path).unwrap();
+        assert_eq!(event.agent, "agent");
+        assert_eq!(event.kind, "matd:result");
+        assert_eq!(event.payload["matd_self_reported"], json!(true));
+        assert_eq!(event.payload["matd_claimed_agent"], json!("ceo"));
+        assert_eq!(event.payload["matd_claimed_kind"], json!("message:send"));
+        assert_eq!(event.payload["tokens"], json!(10_000_000));
+        assert_eq!(event.payload["cost_usd"], json!(10_000.0));
+        let _ = std::fs::remove_file(&path);
+        // Empty result file is no result, not a passing event.
+        let empty = create_temp_run_file("test-result", 1, None).unwrap();
+        assert!(result_event(&empty).is_none());
+        let _ = std::fs::remove_file(&empty);
+    }
 }
