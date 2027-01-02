@@ -1,6 +1,6 @@
 [package]
 name = "matd"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Rewind your AI agents. Never charge twice. Local-first multi-agent time-travel debugger. Written by Muse."
 license = "Apache-2.0"
